@@ -28,7 +28,7 @@
 //                   field that cannot hold them has no CBOR spelling
 //   indefinite      written never (deterministic encoding), read always
 
-import "../../resid-serial/src/serial.resid";
+import "resid-serial/serial.resid";
 import "head.resid";
 import "floats.resid";
 

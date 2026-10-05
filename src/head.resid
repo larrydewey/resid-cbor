@@ -7,8 +7,8 @@
 // "indefinite length" to a container and "break" where an item is expected.
 // Encoding always takes the shortest form that holds the argument.
 
-import "../../resid-serial/src/serial.resid";
-import "../../resid-serial/src/seq.resid";
+import "resid-serial/serial.resid";
+import "resid-serial/seq.resid";
 
 // ─── Heads ───────────────────────────────────────────────────────────
 
