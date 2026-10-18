@@ -106,7 +106,8 @@ Int main() {
     check_text("type/null as int", int_err("f6"), "invalid type: expected an integer, found null");
     check_text("type/array as struct", point_err("83010203"), "invalid type: expected a struct, found a sequence");
     check_text("type/struct as array", list_err("a0"), "invalid type: expected a sequence, found a map");
-    check_text("type/map as struct key", point_err("a101"), "invalid type: expected a field name, found an unsigned integer");
+    check_text("type/bool as struct key", point_err("a1f5"), "invalid type: expected a field name, found a boolean");
+    check_text("type/int key not a field", point_err("a10101"), "missing field `x`");
 
     // Struct fields.
     check_text("field/missing", point_err("a1617801"), "missing field `y`");
@@ -115,7 +116,8 @@ Int main() {
 
     // Enums.
     check_text("variant/unknown", shape_err("634e6f50"), "unknown variant `NoP`, expected `Circle` or `Dot`");
-    check_text("variant/not a variant", shape_err("01"), "invalid type: expected an enum variant, found an unsigned integer");
+    check_text("variant/not a variant", shape_err("f5"), "invalid type: expected an enum variant, found a boolean");
+    check_text("variant/int names none", shape_err("01"), "unknown variant `1`, expected `Circle` or `Dot`");
     check_text("variant/empty map", shape_err("a0"), "a variant map has no name");
     check_text("variant/two entries", shape_err("a266436972636c650363446f7403"), "a variant map has more than one entry");
 

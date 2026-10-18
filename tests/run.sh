@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
 # Run the tests: build resid-derive from ../resid-serial, regenerate the
-# derive model, then compile every test program and compare its output and
-# exit status with the golden NAME.out beside it.
+# derive model and the CDDL schema's types, then compile every test program
+# and compare its output and exit status with the golden NAME.out beside it.
 #
 #   tests/run.sh            run everything
-#   tests/run.sh --update   rewrite the .out files from the current output
+#   tests/run.sh --update   rewrite the .out files (and schema.golden) from
+#                           the current output
 #
 # RESIDC picks the compiler (default: residc on PATH, else ~/.resid/bin/residc).
 set -uo pipefail
@@ -39,7 +40,28 @@ compile "$SERIAL/tools/resid-derive.resid" "$WORK/resid-derive" || { echo "FAIL 
     echo "FAIL resid-derive on tests/model.resid"; exit 1;
 }
 
-for src in vectors roundtrip indefinite errors value derive; do
+# resid-cddl, the types it generates from tests/schema.cddl (compared with
+# the golden schema.golden), and their instances.
+compile "$ROOT/tools/resid-cddl.resid" "$WORK/resid-cddl" || { echo "FAIL build resid-cddl"; exit 1; }
+( cd "$ROOT/tests" && "$WORK/resid-cddl" --cbor ../src schema.cddl > /dev/null ) || {
+    echo "FAIL resid-cddl on tests/schema.cddl"; exit 1;
+}
+if [ "$UPDATE" = 1 ]; then
+    cp "$ROOT/tests/schema.resid" "$ROOT/tests/schema.golden"
+    echo "UPDATED schema.golden"
+elif diff -u "$ROOT/tests/schema.golden" "$ROOT/tests/schema.resid" > "$WORK/diff.txt"; then
+    echo "PASS resid-cddl output"
+    pass=$((pass + 1))
+else
+    echo "FAIL resid-cddl output"
+    head -40 "$WORK/diff.txt"
+    fail=$((fail + 1))
+fi
+( cd "$ROOT/tests" && "$WORK/resid-derive" --lib resid-serial schema.resid > /dev/null ) || {
+    echo "FAIL resid-derive on tests/schema.resid"; exit 1;
+}
+
+for src in vectors roundtrip indefinite errors value derive deterministic cddl; do
     want="$ROOT/tests/$src.out"
     bin="$WORK/$src"
     if ! compile "$ROOT/tests/$src.resid" "$bin"; then

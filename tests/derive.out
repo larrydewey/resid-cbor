@@ -1,4 +1,5 @@
 ok   config/hex
+ok   config/declared order
 ok   config/back
 ok   config/alias
 ok   config/minimal
@@ -15,4 +16,13 @@ ok   loose/num
 ok   loose/word
 ok   loose/nothing
 ok   loose/ambiguous
+ok   header/hex
+ok   header/back
+ok   header/text keys
+ok   header/int_keys off
+ok   alg/unit
+ok   alg/payload
+ok   alg/back
+ok   alg/payload back
+ok   alg/unknown
 exit 0

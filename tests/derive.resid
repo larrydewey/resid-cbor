@@ -53,10 +53,15 @@ Int main() {
     Option(Str) some_mail = Some("a@b");
     Config c = Config {.host_name = "example.com", .login_count = 3, .email = some_mail, .secret = "hunter2"};
 
-    // rename_all camelCase, rename, skip, and the field order as written.
-    // Written as the map CBOR makes of a record: a2, the fields in order,
-    // each name as a text key.
-    check_text("config/hex", hex_of(c), "a368686f73746e616d656b6578616d706c652e636f6d6a6c6f67696e436f756e740365656d61696c63614062");
+    // rename_all camelCase, rename, skip. Written as the map CBOR makes of
+    // a record, each name a text key, in deterministic order: the keys
+    // sorted bytewise, so the shorter "email" comes first.
+    check_text("config/hex", hex_of(c), "a365656d61696c6361406268686f73746e616d656b6578616d706c652e636f6d6a6c6f67696e436f756e7403");
+
+    // Not deterministic: the fields in the order they are declared.
+    CborOpts streamed = CborOpts {.deterministic = false, .int_keys = true};
+    List(Int) declared = to_cbor_with(c, streamed) else { [] };
+    check_text("config/declared order", cbor_hex(declared), "a368686f73746e616d656b6578616d706c652e636f6d6a6c6f67696e436f756e740365656d61696c63614062");
 
     // Round trip, and the alias on decode.
     check_text("config/back", config_text(hex_of(c)), "example.com/3");
@@ -91,5 +96,37 @@ Int main() {
     check_text("loose/nothing", loose_text("f6"), "Nothing");
     check_text("loose/ambiguous", loose_text("05"), "Num(5)");
 
+    // Integer keys: "1", "4" and "-1" go out as 01, 04 and 20, and sort
+    // before the text key "label".
+    Header hd = Header {.alg = 0 - 7, .kid = "k", .note = "n", .extra = 2};
+    check_text("header/hex", hex_text_of(to_cbor_hex(hd)), "a4012604616b20616e656c6162656c02");
+    check_text("header/back", header_text(hex_text_of(to_cbor_hex(hd))), "-7/k/n/2");
+    // Read in any order, and from text keys too.
+    check_text("header/text keys", header_text("a46131266134616b622d31616e656c6162656c02"), "-7/k/n/2");
+    CborOpts text_keys = CborOpts {.deterministic = true, .int_keys = false};
+    List(Int) texts = to_cbor_with(hd, text_keys) else { [] };
+    check_text("header/int_keys off", cbor_hex(texts), "a46131266134616b622d31616e656c6162656c02");
+
+    // Variant names as integers: unit variants and a payload's key.
+    check_text("alg/unit", hex_text_of(to_cbor_hex(Es256)), "26");
+    check_text("alg/payload", hex_text_of(to_cbor_hex(Named(3))), "a10a03");
+    check_text("alg/back", alg_text("27"), "EdDsa");
+    check_text("alg/payload back", alg_text("a10a03"), "Named(3)");
+    check_text("alg/unknown", alg_text("28"), "decode: unknown variant `-9`, expected `-7`, `-8` or `10`");
+
     return 0;
+}
+
+Str header_text(Str hex) {
+    Result(Header, SerialError) r = from_cbor_hex(hex);
+    if (Err(e) = r) { return "decode: " + error_text(e); }
+    if (Ok(h) = r) { return f"{h.alg}/{h.kid}/{h.note}/{h.extra}"; }
+    return "unreachable";
+}
+
+Str alg_text(Str hex) {
+    Result(Alg, SerialError) r = from_cbor_hex(hex);
+    if (Err(e) = r) { return "decode: " + error_text(e); }
+    if (Ok(a) = r) { return match a { Es256 => "Es256", EdDsa => "EdDsa", Named(n) => f"Named({n})" }; }
+    return "unreachable";
 }

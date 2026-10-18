@@ -21,17 +21,102 @@ Int main() {
 
 | Call | What it does |
 |---|---|
-| `to_cbor(T x) -> Result(List(Int), SerialError)` | the bytes |
+| `to_cbor(T x) -> Result(List(Int), SerialError)` | the bytes, in core deterministic encoding |
+| `to_cbor_with(T x, CborOpts o) -> Result(List(Int), SerialError)` | the bytes, with the options below |
 | `from_cbor(List(Int) bs) -> Result(T, SerialError)` | one value, then `read_end` rejects trailing bytes |
+| `from_cbor_deterministic(List(Int) bs) -> Result(T, SerialError)` | `from_cbor`, for input that must be deterministic |
+| `cbor_require_deterministic(List(Int) bs) -> Result(List(Int), SerialError)` | `bs` back, or the first deterministic-encoding rule it breaks |
 | `to_cbor_hex(T x) -> Result(Str, SerialError)` | the bytes as hex, for logs and tests |
 | `from_cbor_hex(Str hex) -> Result(T, SerialError)` | from hex |
 | `cbor_hex(List(Int) bs) -> Str` | any byte string as hex |
-| `cbor_encoder()` / `cbor_decoder(bs)` / `cbor_bytes(e)` | the raw states, for a caller that threads them itself |
+| `cbor_encoder()` / `cbor_encoder_with(o)` / `cbor_decoder(bs)` / `cbor_bytes(e)` | the raw states, for a caller that threads them itself |
 
 The decoder is self-describing, so `Value`, untagged enums, `flatten`,
-`tag` and unknown-field skipping all work over it. The encoder is
-deterministic (RFC 8949 §4.1): every head and every float takes the shortest
-form that reads back exactly.
+`tag` and unknown-field skipping all work over it.
+
+## Deterministic encoding
+
+`to_cbor` writes core deterministic encoding (RFC 8949 §4.2.1): every head
+and every float takes the shortest form that reads back exactly, no length
+is indefinite, and the entries of every map and struct are sorted by their
+encoded keys, bytewise, so the shorter key comes first (`{"b": 2, "aa": 1}`).
+Two entries with equal keys are an error. So one value has one encoding,
+which is what signing and hashing need.
+
+`cbor_require_deterministic` checks input against the same rules: shortest
+heads, no indefinite lengths, keys strictly increasing, the shortest exact
+float (NaN only as `f97e00`), no bignum that fits a plain head or has a
+leading zero byte, nothing after the item. `from_cbor_deterministic` decodes
+only input that passes, so two encodings of one value are never both
+accepted. Plain `from_cbor` stays liberal and reads any well-formed CBOR.
+
+```resid
+CborOpts streamed = CborOpts {.deterministic = false, .int_keys = true};
+Result(List(Int), SerialError) bytes = to_cbor_with(x, streamed);
+```
+
+| Option (`cbor_opts()` has both on) | Off |
+|---|---|
+| `deterministic`: sort each map's entries | entries go out in the order the instance writes them (a struct's in declaration order), streamed instead of buffered per map |
+| `int_keys`: names spelled as integers are integers | every field and variant name is a text string |
+
+## Integer keys
+
+COSE, CWT and most CDDL-defined protocols key their maps with small
+integers. A field or variant renamed to a decimal integer is written as that
+integer, and reads back from it:
+
+```resid
+//@ serial
+type Header = {
+    Int alg;                        //@ rename = "1"
+    ByteBuf kid;                    //@ rename = "4"
+};
+// Header {.alg = -7, .kid = ...} is a2 01 26 04 42 ...
+```
+
+The name must be the integer exactly as it prints (`"1"`, `"-7"`; not
+`"01"` or `"+1"`). Decoding accepts an integer key for such a field whether
+or not `int_keys` was on when it was written, and a text key still matches
+its name, so data written either way reads back. A unit variant renamed to
+an integer is that integer (`alg = -7 / -8` in CDDL), and a variant with a
+payload is `{int: payload}`.
+
+## CDDL
+
+`tools/resid-cddl` turns a CDDL schema (RFC 8610) into Resid types,
+annotated for `resid-derive`:
+
+```sh
+residc tools/resid-cddl.resid -o resid-cddl -depmap deps.txt
+./resid-cddl schema.cddl                          # writes schema.resid
+./resid-derive --lib resid-serial schema.resid    # writes schema_serial.resid
+```
+
+| CDDL | Resid |
+|---|---|
+| `{ k: T, ? j: U }` | a record; a `?` member is an `Option` field left out when `None` |
+| `{ 1 => T }`, or `alg = 1` and `{ alg => T }` | a field renamed to `"1"` (named `key_1`, or `alg`), an integer key on the wire |
+| `{ "not-before": T }` | a field `not_before` renamed to `"not-before"` |
+| `{ * K => V }` | `Map(K, V)` |
+| `{ k: T, * tstr => any }` | the record; other keys are skipped when read |
+| `[ * T ]`, `[ + T ]` | `List(T)` |
+| `[ a: T, b: U ]` | a record written as a two-element array (its instances are generated with it) |
+| `A / B` | an untagged enum, one variant per choice |
+| `-7 / -8 / "none"` | an enum of unit variants renamed to the values |
+| `T / nil` | `Option(T)` |
+| `name = T` | a transparent one-field record, and `T` wherever `name` is used |
+| `name = ( ... )`, `~name` | a group, inlined where it is used |
+| `#6.n(T)`, `T .size n`, `a..b` | `T`, `T`, `Int` or `Float`: the tag, control and range are not checked |
+
+Prelude types map onto the data model: `uint` `UInt(64)`, `int`/`nint`
+`Int`, `bigint` `Int(128)`, `biguint` `UInt(128)`, `bstr` `ByteBuf`,
+`tstr` `Str`, `bool` `Bool`, `float*` `Float`, `nil`/`null` `Unit`, `any`
+`Value`. Generic rules, group choices (`//`), choices from groups (`&`),
+optional members of fixed arrays and type-computed keys without `*` are
+reported with their line. `--lib DIR` and `--cbor DIR` set where the
+generated file imports resid-serial and this package from (by package name
+by default).
 
 ## How the data model maps onto CBOR
 
@@ -46,9 +131,9 @@ form that reads back exactly.
 | `Unit`, `Option(T)` `None` | null |
 | `Option(T)` `Some(v)` | `v` |
 | `List(T)`, `Set(T)`, `List(T, N)` | major type 4 (a set in sorted order) |
-| `Map(K, V)` | major type 5, sorted by key |
-| a record | a map, the field names as text keys |
-| a unit variant | its name as a text string |
+| `Map(K, V)` | major type 5, sorted by encoded key, bytewise |
+| a record | a map, the field names as text keys (integer keys for names spelled as integers), sorted as above |
+| a unit variant | its name as a text string (or an integer, as above) |
 | a variant with a payload | a one-entry map `{name: payload}` |
 | `Result(T, E)` | the enum `Result { Ok(T), Err(E) }`, so above |
 | `Dec(N)` | its decimal text |
@@ -68,6 +153,8 @@ decoded from CBOR keeps what the bytes said — a map, not a record.
 | `src/cbor.resid` | `Encoder(CborEnc)` and `Decoder(CborDec)`, the entry points |
 | `src/head.resid` | CBOR heads, UTF-8 both ways, hex |
 | `src/floats.resid` | IEEE-754 binary16/32/64 bits, built from the value's own arithmetic |
+| `src/cddl.resid` | what the code `resid-cddl` generates calls: the fixed-array element reads |
+| `tools/resid-cddl.resid` | the CDDL to Resid generator |
 
 ## Tests
 
@@ -76,12 +163,16 @@ tests/run.sh             # RESIDC=/path/to/residc to pick the compiler
 tests/run.sh --update    # rewrite the golden .out files
 ```
 
-219 checks across six programs: the RFC 8949 Appendix A vectors both ways
+276 checks across eight programs: the RFC 8949 Appendix A vectors both ways
 (`vectors`), the whole model round-tripping (`roundtrip`), the
 indefinite-length and untyped reads (`indefinite`), what bad bytes report
-(`errors`), the `Value` tree (`value`), and instances generated by
-`resid-derive` (`derive`). `run.sh` builds `resid-derive` from the sibling
-checkout and regenerates `tests/model_serial.resid` before compiling.
+(`errors`), the `Value` tree (`value`), instances generated by
+`resid-derive`, integer keys among them (`derive`), deterministic encoding
+and the deterministic check (`deterministic`), and types generated by
+`resid-cddl` from `tests/schema.cddl` (`cddl`). `run.sh` builds
+`resid-derive` from the sibling checkout and `resid-cddl` from this one,
+regenerates `tests/model_serial.resid`, `tests/schema.resid` (compared with
+`tests/schema.golden`) and `tests/schema_serial.resid`, then compiles.
 
 ## Requirements
 
@@ -94,3 +185,7 @@ manifest tool (`resid-manifest build resid.toml residc`), or pass
 `residc` the dependency map it writes (`resid-manifest depmap resid.toml
 deps.txt`, then `residc file.resid -depmap deps.txt`). `./install.sh` in
 the Resid checkout installs `resid-manifest` beside `residc`.
+
+## License
+
+MIT. See [LICENSE](LICENSE).

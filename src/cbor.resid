@@ -27,6 +27,10 @@
 //                   exactly; NaN and infinity are rejected, since a float
 //                   field that cannot hold them has no CBOR spelling
 //   indefinite      written never (deterministic encoding), read always
+//   map order       entries sorted by their encoded keys, bytewise (RFC
+//                   8949 §4.2.1), unless CborOpts turns that off
+//   integer keys    a field or variant name spelled as a decimal integer
+//                   is that integer on the wire, as COSE and CWT key maps
 
 import "resid-serial/serial.resid";
 import "head.resid";
@@ -39,9 +43,41 @@ import "floats.resid";
 type CbOut = CoNil | CoCons(CoCell);
 type CoCell = { CbOut next; Int b; };
 
-type CborEnc = { CbOut out; };
+// What an encoder writes.
+//
+//   deterministic   RFC 8949 §4.2.1 core deterministic encoding: on top of
+//                   the shortest heads and floats every encoder writes, the
+//                   entries of each map and struct are sorted by their
+//                   encoded keys, bytewise, and two equal keys are an error.
+//                   Off, entries go out in the order the instance wrote
+//                   them, which streams instead of buffering each map.
+//   int_keys        a field or variant name spelled as a decimal integer
+//                   ("1", "-7"; renamed to it, since an identifier cannot
+//                   be one) is written as that integer, as COSE and CWT key
+//                   their maps. Decoding accepts integer keys either way.
+type CborOpts = { Bool deterministic; Bool int_keys; };
 
-pub CborEnc cbor_encoder() { return CborEnc {.out = CoNil}; }
+// Both on: what `to_cbor` writes.
+pub CborOpts cbor_opts() { return CborOpts {.deterministic = true, .int_keys = true}; }
+
+// A map being sorted: what was written before it, the entries it has
+// finished, and how many bytes of the entry being written are its key.
+type CbOpen = { CbOut outer; Int outer_n; List(CbEntry) done; Int klen; };
+
+// One map entry, its key and value bytes oldest first; the key is the
+// first `klen` of them.
+type CbEntry = { Int klen; List(Int) bytes; };
+
+// `n` counts the bytes in `out` since the innermost open map began (or in
+// all of it, outside any map), so an entry knows where its key ends.
+type CborEnc = { CbOut out; Int n; List(CbOpen) maps; CborOpts opts; };
+
+pub CborEnc cbor_encoder() { return cbor_encoder_with(cbor_opts()); }
+
+pub CborEnc cbor_encoder_with(CborOpts opts) {
+    List(CbOpen) none = [];
+    return CborEnc {.out = CoNil, .n = 0, .maps = none, .opts = opts};
+}
 
 // The bytes written, oldest first. Consumes the state.
 pub List(Int) cbor_bytes(CborEnc e) { return cb_out_list(e.out, ListBuf()); }
@@ -54,8 +90,10 @@ pub List(Int) cb_out_list(CbOut o, ListBuf(Int) b) {
 // are the only place the format can report one.
 CborEnc ce_push(CborEnc e, Int b) {
     CoCell c = CoCell {.next = e.out, .b = b};
-    return CborEnc {.out = CoCons(c)};
+    return CborEnc {.out = CoCons(c), .n = e.n + 1, .maps = e.maps, .opts = e.opts};
 }
+
+CborEnc ce_with(CborEnc e, CbOut out, Int n, List(CbOpen) maps) { return CborEnc {.out = out, .n = n, .maps = maps, .opts = e.opts}; }
 
 CborEnc ce_push_all(CborEnc e, List(Int) bs, Int i) {
     if (i >= bs.len()) { return e; }
@@ -72,14 +110,119 @@ CborEnc ce_text(CborEnc e, Str key) {
     return ce_push_all(ce_head(e, 3, (UInt(64))n), bytes, 0);
 }
 
+// A field or variant name: an integer when `int_keys` is on and the name
+// spells one, otherwise its text.
+CborEnc ce_name(CborEnc e, Str name) {
+    if (e.opts.int_keys && cb_is_int_name(name)) { return ce_int_head(e, str_parse_int(name)); }
+    return ce_text(e, name);
+}
+
+// A decimal integer exactly as Int prints it: no sign but a leading `-`,
+// no leading zeros, no "-0", and short enough that parsing cannot overflow.
+pub Bool cb_is_int_name(Str s) {
+    Int len = str_len(s);
+    if (len == 0 || len > 18 || !str_is_int(s)) { return false; }
+    return f"{str_parse_int(s)}" == s;
+}
+
+// ─── Deterministic maps ──────────────────────────────────────────────
+
+// A map or struct opens: its head goes out in place, and in deterministic
+// mode its entries collect apart, to be sorted when it closes.
+CborEnc ce_open(CborEnc e, Int len) {
+    CborEnc h = ce_head(e, 5, (UInt(64))len);
+    if (!h.opts.deterministic) { return h; }
+    List(CbEntry) none = [];
+    CbOpen m = CbOpen {.outer = h.out, .outer_n = h.n, .done = none, .klen = 0};
+    return ce_with(h, CoNil, 0, h.maps.concat([m]));
+}
+
+// The top open map with `m` in its place.
+CborEnc ce_set_top(CborEnc e, CbOpen m) {
+    Int k = e.maps.len();
+    return ce_with(e, e.out, e.n, e.maps[0..k - 1].concat([m]));
+}
+
+// An entry begins: the one before it, if any, is finished.
+CborEnc ce_entry(CborEnc e) {
+    Int k = e.maps.len();
+    if (!e.opts.deterministic || k == 0 || e.n == 0) { return e; }
+    CbOpen m = e.maps[k - 1];
+    CbEntry done = CbEntry {.klen = m.klen, .bytes = cb_out_list(e.out, ListBuf())};
+    CbOpen m2 = CbOpen {.outer = m.outer, .outer_n = m.outer_n, .done = m.done.concat([done]), .klen = 0};
+    return ce_set_top(ce_with(e, CoNil, 0, e.maps), m2);
+}
+
+// The key of the entry being written ends here.
+CborEnc ce_key_end(CborEnc e) {
+    Int k = e.maps.len();
+    if (!e.opts.deterministic || k == 0) { return e; }
+    CbOpen m = e.maps[k - 1];
+    return ce_set_top(e, CbOpen {.outer = m.outer, .outer_n = m.outer_n, .done = m.done, .klen = e.n});
+}
+
+// A map closes: its entries go out after its head, sorted by key.
+Result(CborEnc, SerialError) ce_close(CborEnc e) {
+    Int k = e.maps.len();
+    if (!e.opts.deterministic || k == 0) { return Ok(e); }
+    CborEnc e1 = ce_entry(e);
+    CbOpen m = e1.maps[k - 1];
+    List(CbEntry) sorted = cb_sort_entries(m.done);
+    Int dup = cb_dup_key(sorted, 1);
+    if (dup >= 0) { return Err(custom_error("duplicate map key " + cb_hex(sorted[dup].bytes[0..sorted[dup].klen]) + " in deterministic encoding")); }
+    CborEnc back = ce_with(e1, m.outer, m.outer_n, e1.maps[0..k - 1]);
+    return Ok(ce_push_entries(back, sorted, 0));
+}
+
+CborEnc ce_push_entries(CborEnc e, List(CbEntry) xs, Int i) {
+    if (i >= xs.len()) { return e; }
+    return ce_push_entries(ce_push_all(e, xs[i].bytes, 0), xs, i + 1);
+}
+
+// The first of two neighbouring equal keys, or -1.
+Int cb_dup_key(List(CbEntry) xs, Int i) {
+    if (i >= xs.len()) { return 0 - 1; }
+    if (cb_key_cmp(xs[i - 1], xs[i], 0) == 0) { return i; }
+    return cb_dup_key(xs, i + 1);
+}
+
+// Bytewise order of two entries' keys (RFC 8949 §4.2.1): the first byte
+// that differs decides, and a key that runs out first is the lesser.
+Int cb_key_cmp(CbEntry a, CbEntry b, Int i) {
+    if (i >= a.klen || i >= b.klen) { return if (a.klen < b.klen) { 0 - 1 } else { if (a.klen > b.klen) { 1 } else { 0 } }; }
+    Int x = a.bytes[i];
+    Int y = b.bytes[i];
+    if (x < y) { return 0 - 1; }
+    if (x > y) { return 1; }
+    return cb_key_cmp(a, b, i + 1);
+}
+
+// A merge sort, stable, so equal keys stay together for the check above.
+List(CbEntry) cb_sort_entries(List(CbEntry) xs) {
+    Int n = xs.len();
+    if (n <= 1) { return xs; }
+    Int mid = n / 2;
+    return cb_merge(cb_sort_entries(xs[0..mid]), cb_sort_entries(xs[mid..n]), 0, 0, ListBuf());
+}
+
+List(CbEntry) cb_merge(List(CbEntry) a, List(CbEntry) b, Int i, Int j, ListBuf(CbEntry) acc) {
+    if (i >= a.len() && j >= b.len()) { return acc.finish(); }
+    if (j >= b.len()) { return cb_merge(a, b, i + 1, j, acc.push(a[i])); }
+    if (i >= a.len()) { return cb_merge(a, b, i, j + 1, acc.push(b[j])); }
+    if (cb_key_cmp(b[j], a[i], 0) < 0) { return cb_merge(a, b, i, j + 1, acc.push(b[j])); }
+    return cb_merge(a, b, i + 1, j, acc.push(a[i]));
+}
+
 Result(CborEnc, SerialError) ce_unit(CborEnc e) { return Ok(ce_push(e, 0xF6)); }
 Result(CborEnc, SerialError) ce_bool(CborEnc e, Bool v) { return Ok(ce_push(e, if (v) { 0xF5 } else { 0xF4 })); }
 
 // A signed integer: major type 1 carries -1 - v, so a negative value is
 // its own negation minus one.
-Result(CborEnc, SerialError) ce_int(CborEnc e, Int v) {
-    if (v >= 0) { return Ok(ce_head(e, 0, (UInt(64))v)); }
-    return Ok(ce_head(e, 1, cb_clamp64(cb_neg_mag(v))));
+Result(CborEnc, SerialError) ce_int(CborEnc e, Int v) { return Ok(ce_int_head(e, v)); }
+
+CborEnc ce_int_head(CborEnc e, Int v) {
+    if (v >= 0) { return ce_head(e, 0, (UInt(64))v); }
+    return ce_head(e, 1, cb_clamp64(cb_neg_mag(v)));
 }
 
 // -1 - v for a negative v, the major type 1 argument: the magnitude of
@@ -152,20 +295,20 @@ Result(CborEnc, SerialError) ce_some(CborEnc e) { return Ok(e); }
 Result(CborEnc, SerialError) ce_seq_begin(CborEnc e, Int len) { return Ok(ce_head(e, 4, (UInt(64))len)); }
 Result(CborEnc, SerialError) ce_seq_elem(CborEnc e) { return Ok(e); }
 Result(CborEnc, SerialError) ce_seq_end(CborEnc e) { return Ok(e); }
-Result(CborEnc, SerialError) ce_map_begin(CborEnc e, Int len) { return Ok(ce_head(e, 5, (UInt(64))len)); }
-Result(CborEnc, SerialError) ce_map_key(CborEnc e) { return Ok(e); }
-Result(CborEnc, SerialError) ce_map_value(CborEnc e) { return Ok(e); }
-Result(CborEnc, SerialError) ce_map_end(CborEnc e) { return Ok(e); }
+Result(CborEnc, SerialError) ce_map_begin(CborEnc e, Int len) { return Ok(ce_open(e, len)); }
+Result(CborEnc, SerialError) ce_map_key(CborEnc e) { return Ok(ce_entry(e)); }
+Result(CborEnc, SerialError) ce_map_value(CborEnc e) { return Ok(ce_key_end(e)); }
+Result(CborEnc, SerialError) ce_map_end(CborEnc e) { return ce_close(e); }
 
 // A struct is a map; its name is not stored, since the field names are.
-Result(CborEnc, SerialError) ce_struct_begin(CborEnc e, Str name, Int len) { return Ok(ce_head(e, 5, (UInt(64))len)); }
-Result(CborEnc, SerialError) ce_field(CborEnc e, Str key) { return Ok(ce_text(e, key)); }
-Result(CborEnc, SerialError) ce_struct_end(CborEnc e) { return Ok(e); }
+Result(CborEnc, SerialError) ce_struct_begin(CborEnc e, Str name, Int len) { return Ok(ce_open(e, len)); }
+Result(CborEnc, SerialError) ce_field(CborEnc e, Str key) { return Ok(ce_key_end(ce_name(ce_entry(e), key))); }
+Result(CborEnc, SerialError) ce_struct_end(CborEnc e) { return ce_close(e); }
 
 // A unit variant is its name; a variant with a payload is a one-entry map
-// keyed by it.
-Result(CborEnc, SerialError) ce_unit_variant(CborEnc e, Str enum_name, Int index, Str variant) { return Ok(ce_text(e, variant)); }
-Result(CborEnc, SerialError) ce_variant_begin(CborEnc e, Str enum_name, Int index, Str variant) { return Ok(ce_text(ce_head(e, 5, 1), variant)); }
+// keyed by it, which needs no sorting.
+Result(CborEnc, SerialError) ce_unit_variant(CborEnc e, Str enum_name, Int index, Str variant) { return Ok(ce_name(e, variant)); }
+Result(CborEnc, SerialError) ce_variant_begin(CborEnc e, Str enum_name, Int index, Str variant) { return Ok(ce_name(ce_head(e, 5, 1), variant)); }
 Result(CborEnc, SerialError) ce_variant_end(CborEnc e) { return Ok(e); }
 Bool ce_human(CborEnc e) { return false; }
 
@@ -185,6 +328,12 @@ Encoder(CborEnc) = {
 @needs(Encode(T, CborEnc))
 pub Result(List(Int), SerialError) to_cbor(T x) {
     CborEnc e = encode(x, cbor_encoder())?;
+    return Ok(cbor_bytes(e));
+}
+
+@needs(Encode(T, CborEnc))
+pub Result(List(Int), SerialError) to_cbor_with(T x, CborOpts opts) {
+    CborEnc e = encode(x, cbor_encoder_with(opts))?;
     return Ok(cbor_bytes(e));
 }
 
@@ -707,15 +856,30 @@ Result(Parsed(FieldKey, CborDec), SerialError) cd_field(CborDec d, List(Str) fie
 Result(Parsed(FieldKey, CborDec), SerialError) cd_field_key(CborDec d, List(Str) fields) {
     Parsed(CbHead, CborDec) h = cd_read_head(d, "a field name")?;
     CbHead head = h.value;
+    // An integer key names the field renamed to its decimal text.
+    if (head.mt == 0 || head.mt == 1) { return parsed(cb_field_key(fields, cb_int_text(head)), h.rest); }
     if (head.mt != 3 || head.ai == 31) { return Err(invalid_type("a field name", cb_head_name(head))); }
     Int len = cb_fit_arg(head.arg, h.rest, "a field name");
     if (len < 0) { return Err(eof_error("a field name")); }
     Result(Str, SerialError) r = cb_str_at(h.rest.in, h.rest.pos, h.rest.pos + len, "a field name");
     if (Err(e) = r) { return Err(e); }
     return match r {
-        Ok(s) => parsed(if (name_index(fields, s) < 0) { UnknownField(s) } else { KnownField(name_index(fields, s)) }, cd_take(h.rest, len)),
+        Ok(s) => parsed(cb_field_key(fields, s), cd_take(h.rest, len)),
         Err(e) => Err(e)
     };
+}
+
+FieldKey cb_field_key(List(Str) fields, Str name) {
+    Int i = name_index(fields, name);
+    return if (i < 0) { UnknownField(name) } else { KnownField(i) };
+}
+
+// A major type 0 or 1 head's integer as decimal text, the spelling of the
+// name an integer key stands for.
+pub Str cb_int_text(CbHead h) {
+    if (h.mt == 0) { return f"{h.arg}"; }
+    Int(128) v = i128(0) - (Int(128))h.arg - i128(1);
+    return f"{v}";
 }
 
 // ─── Variants ────────────────────────────────────────────────────────
@@ -729,6 +893,7 @@ Result(Parsed(Str, CborDec), SerialError) cd_variant_name_at(CborDec d) {
     // A semantic tag (RFC 8949 §5) is transparent here: the variant it
     // wraps is the one that names itself.
     if (head.mt == 6 && head.arg != 2 && head.arg != 3) { return cd_variant_name_at(h.rest); }
+    if (head.mt == 0 || head.mt == 1) { return parsed(cb_int_text(head), h.rest); }
     if (head.mt == 3) {
         if (head.ai == 31) { return Err(unsupported("an indefinite variant name")); }
         Int len = cb_fit_arg(head.arg, h.rest, "a variant name");
@@ -901,3 +1066,129 @@ pub Result(T, SerialError) from_cbor_hex(Str hex) {
 }
 
 pub Str cbor_hex(List(Int) bs) { return cb_hex(bs); }
+
+// ─── Deterministic input ─────────────────────────────────────────────
+
+// `bs` back when it is exactly one data item in core deterministic encoding
+// (RFC 8949 §4.2.1, with the float rules of §4.2.2), otherwise the first
+// rule it breaks:
+//
+//   - every head is the shortest that holds its argument
+//   - no indefinite lengths
+//   - map keys strictly increasing, bytewise, so none is repeated
+//   - a float is the shortest of half, single or double that is exact, and
+//     NaN is the half 0xf97e00
+//   - a bignum (tag 2 or 3) has no leading zero byte and does not fit the
+//     plain integer heads
+//   - nothing follows the item
+//
+// to_cbor writes only bytes this accepts.
+pub Result(List(Int), SerialError) cbor_require_deterministic(List(Int) bs) {
+    Int end = cb_det_item(bs, 0)?;
+    if (end < bs.len()) { return Err(trailing_input(f"{bs.len() - end} byte(s)")); }
+    return Ok(bs);
+}
+
+// from_cbor, for input that must be deterministic: two encodings of one
+// value cannot both be accepted.
+@needs(Decode(T, CborDec))
+pub Result(T, SerialError) from_cbor_deterministic(List(Int) bs) {
+    List(Int) ok = cbor_require_deterministic(bs)?;
+    return from_cbor(ok);
+}
+
+SerialError cb_not_det(Str what, Int at) { return syntax_error(f"{what} at byte {at} is not deterministic"); }
+
+// The item at `at`, checked; the position just past it.
+Result(Int, SerialError) cb_det_item(List(Int) bs, Int at) {
+    CbHead h = cd_peek_head(cbor_decoder(bs), at, "a value")?;
+    if (h.ai == 31) { return Err(cb_not_det("an indefinite length", at)); }
+    if (h.ai >= 28) { return Err(syntax_error(f"reserved additional information {h.ai} at byte {at}")); }
+    if (h.mt == 7) { return cb_det_simple(bs, at, h.ai); }
+    if (!cb_shortest(h)) { return Err(cb_not_det("a head longer than its argument needs", at)); }
+    Int body = at + cb_head_len(h);
+    if (h.mt == 0 || h.mt == 1) { return Ok(body); }
+    // A length or a count no longer than what is left; each part is at
+    // least a byte, so a larger one cannot be satisfied.
+    if (h.mt != 6 && h.arg > u64(bs.len() - body)) { return Err(eof_error(cb_head_name(h))); }
+    if (h.mt == 2 || h.mt == 3) { return Ok(body + (Int)h.arg); }
+    if (h.mt == 4) { return cb_det_items(bs, body, (Int)h.arg); }
+    if (h.mt == 5) { return cb_det_entries(bs, body, (Int)h.arg, 0 - 1, 0 - 1); }
+    if (h.arg == u64(2) || h.arg == u64(3)) { return cb_det_bignum(bs, body); }
+    return cb_det_item(bs, body);
+}
+
+// The head's argument needs every byte it was given.
+Bool cb_shortest(CbHead h) {
+    if (h.ai < 24) { return true; }
+    if (h.ai == 24) { return h.arg >= u64(24); }
+    if (h.ai == 25) { return h.arg > u64(255); }
+    if (h.ai == 26) { return h.arg > u64(65535); }
+    return h.arg > u64(4294967295);
+}
+
+// Major type 7: a simple value or a float.
+Result(Int, SerialError) cb_det_simple(List(Int) bs, Int at, Int ai) {
+    if (ai < 24) { return Ok(at + 1); }
+    if (ai == 24) {
+        if (at + 1 >= bs.len()) { return Err(eof_error("a simple value")); }
+        if (bs[at + 1] < 32) { return Err(syntax_error(f"a simple value below 32 in two bytes at byte {at}")); }
+        return Ok(at + 2);
+    }
+    Int w = cb_arg_width(ai);
+    if (at + 1 + w > bs.len()) { return Err(eof_error("a float")); }
+    Float v = if (ai == 25) { cb_f16_from(bs, at + 1) } else { if (ai == 26) { cb_f32_from(bs, at + 1) } else { cb_f64_from(bs, at + 1) } };
+    if (ai == 25) {
+        if (cb_is_nan(v) && (bs[at + 1] != 0x7E || bs[at + 2] != 0)) { return Err(cb_not_det("a NaN other than 0xf97e00", at)); }
+        return Ok(at + 3);
+    }
+    if (cb_is_nan(v) || cb_is_inf(v)) { return Err(cb_not_det("a NaN or infinity wider than half precision", at)); }
+    if (cb_fits_f16(v)) { return Err(cb_not_det("a float that fits in half precision", at)); }
+    if (ai == 27 && cb_fits_f32(v)) { return Err(cb_not_det("a double that fits in single precision", at)); }
+    return Ok(at + 1 + w);
+}
+
+Result(Int, SerialError) cb_det_items(List(Int) bs, Int at, Int n) {
+    if (n == 0) { return Ok(at); }
+    Int next = cb_det_item(bs, at)?;
+    return cb_det_items(bs, next, n - 1);
+}
+
+// `n` entries left; the previous key is bs[ks..ke], or ks is -1 before the
+// first.
+Result(Int, SerialError) cb_det_entries(List(Int) bs, Int at, Int n, Int ks, Int ke) {
+    if (n == 0) { return Ok(at); }
+    Int kend = cb_det_item(bs, at)?;
+    if (ks >= 0) {
+        Int c = cb_span_cmp(bs, ks, ke, at, kend, 0);
+        if (c == 0) { return Err(syntax_error(f"duplicate map key at byte {at}")); }
+        if (c > 0) { return Err(cb_not_det("a map key out of order", at)); }
+    }
+    Int vend = cb_det_item(bs, kend)?;
+    return cb_det_entries(bs, vend, n - 1, at, kend);
+}
+
+// Bytewise order of bs[a0..a1] and bs[b0..b1].
+Int cb_span_cmp(List(Int) bs, Int a0, Int a1, Int b0, Int b1, Int i) {
+    Bool a_done = a0 + i >= a1;
+    Bool b_done = b0 + i >= b1;
+    if (a_done && b_done) { return 0; }
+    if (a_done) { return 0 - 1; }
+    if (b_done) { return 1; }
+    Int x = bs[a0 + i];
+    Int y = bs[b0 + i];
+    if (x != y) { return if (x < y) { 0 - 1 } else { 1 }; }
+    return cb_span_cmp(bs, a0, a1, b0, b1, i + 1);
+}
+
+// The byte string under tag 2 or 3: a magnitude too wide for a plain head,
+// with no leading zero byte.
+Result(Int, SerialError) cb_det_bignum(List(Int) bs, Int at) {
+    CbHead h = cd_peek_head(cbor_decoder(bs), at, "a bignum")?;
+    if (h.mt != 2) { return Err(invalid_type("a bignum's byte string", cb_head_name(h))); }
+    Int end = cb_det_item(bs, at)?;
+    Int body = at + cb_head_len(h);
+    if (end - body <= 8) { return Err(cb_not_det("a bignum that fits a plain integer head", at)); }
+    if (bs[body] == 0) { return Err(cb_not_det("a bignum with a leading zero byte", at)); }
+    return Ok(end);
+}

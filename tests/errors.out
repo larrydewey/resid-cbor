@@ -11,12 +11,14 @@ ok   type/bool as int
 ok   type/null as int
 ok   type/array as struct
 ok   type/struct as array
-ok   type/map as struct key
+ok   type/bool as struct key
+ok   type/int key not a field
 ok   field/missing
 ok   field/duplicate
 ok   field/indefinite duplicate
 ok   variant/unknown
 ok   variant/not a variant
+ok   variant/int names none
 ok   variant/empty map
 ok   variant/two entries
 ok   trailing/one byte

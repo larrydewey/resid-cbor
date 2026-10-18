@@ -1,0 +1,35 @@
+ok   map/int keys
+ok   map/text keys
+ok   struct/sorted
+ok   nested
+ok   struct/streamed
+ok   check/map
+ok   check/struct
+ok   check/float16
+ok   check/float32
+ok   check/float64
+ok   check/nan
+ok   check/bignum
+ok   check/tag
+ok   check/simple
+ok   reject/long int
+ok   reject/long length
+ok   reject/indefinite
+ok   reject/indefinite text
+ok   reject/order
+ok   reject/length order
+ok   reject/duplicate
+ok   reject/nested order
+ok   reject/wide float
+ok   reject/wide double
+ok   reject/double as single
+ok   reject/nan payload
+ok   reject/wide nan
+ok   reject/small bignum
+ok   reject/zero-led bignum
+ok   reject/simple in two
+ok   reject/trailing
+ok   reject/short
+ok   decode/ok
+ok   decode/rejected
+exit 0

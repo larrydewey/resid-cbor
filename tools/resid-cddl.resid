@@ -1,0 +1,1075 @@
+// resid-cddl — Resid types from a CDDL schema (RFC 8610), ready for
+// resid-derive.
+//
+// Each type rule becomes a Resid type annotated `//@ serial`, so running
+// resid-derive over the output gives them their Encode/Decode instances; the
+// one shape resid-derive cannot describe, an array with fixed positions,
+// gets its instances written here instead.
+//
+//     resid-cddl [--lib DIR] [--cbor DIR] [-o OUT] FILE.cddl
+//     resid-derive --lib resid-serial OUT
+//
+//   -o OUT      the Resid file to write (default FILE.resid beside FILE)
+//   --lib DIR   where resid-serial's modules are (default resid-serial)
+//   --cbor DIR  where resid-cbor's modules are (default resid-cbor)
+//
+// How CDDL maps onto Resid:
+//
+//   { k: T, ? j: U }        a record; `?` is an Option field left out when
+//                           None. A key that is not a lowercase identifier
+//                           is a `rename`; an integer key (`1 => T`, or a
+//                           rule that names one, `alg = 1` then `alg => T`)
+//                           is a rename to its decimal text, which resid-cbor
+//                           writes as the integer
+//   { * K => V }            Map(K, V)
+//   { k: T, * tstr => any } the record; other keys are skipped when read
+//   [ * T ] / [ + T ]       List(T)
+//   [ a: T, b: U ]          a record written as a two-element array
+//   A / B                   an untagged enum, one variant per choice
+//   1 / 2 / "x"             an enum of unit variants renamed to the values
+//   T / nil                 Option(T)
+//   name = T                a transparent one-field record (and T itself
+//                           wherever `name` is used)
+//   name = (k: T, ...)      a group, inlined where it is used
+//   #6.n(T), T .ctl x, a..b T; the tag, control and range are not checked
+//
+// The standard prelude types map to Resid's: uint UInt(64), int and nint
+// Int, bigint Int(128), biguint UInt(128), bstr ByteBuf, tstr Str, bool
+// Bool, float Float, nil and null Unit, any Value.
+//
+// Not supported, and reported with their line: generic rules, group
+// choices (`//`), choices from groups (`&`), optional or repeated members
+// of fixed arrays, and keys computed from types without `*`.
+
+// ─── Lexer ──────────────────────────────────────────────────────────
+
+// kind: 0 name, 1 number, 2 punctuation, 4 text, 5 bytes, 6 control
+// operator (`.size`), 9 the end
+type Tok = { Int kind; Str text; Int line; };
+
+Bool is_alpha(Int c) { return (c >= 65 && c <= 90) || (c >= 97 && c <= 122); }
+Bool is_digit(Int c) { return c >= 48 && c <= 57; }
+Bool is_hex(Int c) { return is_digit(c) || (c >= 65 && c <= 70) || (c >= 97 && c <= 102); }
+Bool is_name_start(Int c) { return is_alpha(c) || c == 64 || c == 95 || c == 36; }
+Bool is_name_char(Int c) { return is_name_start(c) || is_digit(c) || c == 45 || c == 46; }
+
+List(Tok) lex(Str src) {
+    List(Tok) none = [];
+    return lex_at(src, 0, 1, none);
+}
+
+Int char_at(Str s, Int i) { return if (i < str_len(s)) { str_char_at(s, i) } else { 0 }; }
+
+Tok tok(Int kind, Str text, Int line) { return Tok {.kind = kind, .text = text, .line = line}; }
+
+List(Tok) lex_at(Str src, Int i, Int line, List(Tok) acc) {
+    Int n = str_len(src);
+    if (i >= n) { return acc; }
+    Int c = str_char_at(src, i);
+    Int c2 = char_at(src, i + 1);
+    if (c == 10) { return lex_at(src, i + 1, line + 1, acc); }
+    if (c == 32 || c == 9 || c == 13) { return lex_at(src, i + 1, line, acc); }
+    if (c == 59) { return lex_at(src, line_end(src, i), line, acc); }
+    if (c == 34) {
+        Int e = quote_end(src, i + 1, 34);
+        return lex_at(src, e, line, acc.concat([tok(4, str_slice(src, i + 1, e - 1), line)]));
+    }
+    if (c == 39 || ((c == 104 || c == 98) && c2 == 39)) {
+        Int open = if (c == 39) { i } else { i + 1 };
+        Int e2 = quote_end(src, open + 1, 39);
+        return lex_at(src, e2, line, acc.concat([tok(5, str_slice(src, i, e2), line)]));
+    }
+    if (is_name_start(c)) {
+        Int e3 = name_end(src, i);
+        return lex_at(src, e3, line, acc.concat([tok(0, str_slice(src, i, e3), line)]));
+    }
+    if (c == 46 && is_alpha(c2)) {
+        Int e4 = name_end(src, i + 1);
+        return lex_at(src, e4, line, acc.concat([tok(6, str_slice(src, i, e4), line)]));
+    }
+    if (is_digit(c) || (c == 45 && is_digit(c2))) {
+        Int e5 = number_end(src, if (c == 45) { i + 1 } else { i });
+        return lex_at(src, e5, line, acc.concat([tok(1, str_slice(src, i, e5), line)]));
+    }
+    Str p = punct_at(src, i);
+    return lex_at(src, i + str_len(p), line, acc.concat([tok(2, p, line)]));
+}
+
+// The longest punctuation at `i`.
+Str punct_at(Str src, Int i) {
+    List(Str) multi = ["//=", "...", "=>", "/=", "//", ".."];
+    return punct_try(src, i, multi, 0);
+}
+
+Str punct_try(Str src, Int i, List(Str) multi, Int k) {
+    if (k >= multi.len()) { return str_from_code(str_char_at(src, i)); }
+    Str m = multi[k];
+    if (str_slice(src, i, i + str_len(m)) == m) { return m; }
+    return punct_try(src, i, multi, k + 1);
+}
+
+Int line_end(Str src, Int i) {
+    if (i >= str_len(src) || str_char_at(src, i) == 10) { return i; }
+    return line_end(src, i + 1);
+}
+
+// Just past the closing quote.
+Int quote_end(Str src, Int i, Int q) {
+    if (i >= str_len(src)) { return i; }
+    Int c = str_char_at(src, i);
+    if (c == 92) { return quote_end(src, i + 2, q); }
+    if (c == q) { return i + 1; }
+    return quote_end(src, i + 1, q);
+}
+
+// A name may hold `-` and `.` but not end with them.
+Int name_end(Str src, Int i) {
+    Int e = name_run(src, i);
+    return name_trim(src, i, e);
+}
+
+Int name_run(Str src, Int i) {
+    if (i >= str_len(src) || !is_name_char(str_char_at(src, i))) { return i; }
+    return name_run(src, i + 1);
+}
+
+Int name_trim(Str src, Int start, Int e) {
+    if (e <= start + 1) { return e; }
+    Int c = str_char_at(src, e - 1);
+    if (c == 45 || c == 46) { return name_trim(src, start, e - 1); }
+    return e;
+}
+
+// Decimal or 0x hex, with an optional fraction and exponent; `..` after
+// the digits is a range, not a fraction.
+Int number_end(Str src, Int i) {
+    if (char_at(src, i) == 48 && (char_at(src, i + 1) == 120 || char_at(src, i + 1) == 98)) { return hex_end(src, i + 2); }
+    Int e = digits_end(src, i);
+    Int f = if (char_at(src, e) == 46 && is_digit(char_at(src, e + 1))) { digits_end(src, e + 1) } else { e };
+    if (char_at(src, f) == 101 || char_at(src, f) == 69) {
+        Int sign = if (char_at(src, f + 1) == 43 || char_at(src, f + 1) == 45) { f + 2 } else { f + 1 };
+        return digits_end(src, sign);
+    }
+    return f;
+}
+
+Int digits_end(Str src, Int i) {
+    if (!is_digit(char_at(src, i))) { return i; }
+    return digits_end(src, i + 1);
+}
+
+Int hex_end(Str src, Int i) {
+    if (!is_hex(char_at(src, i))) { return i; }
+    return hex_end(src, i + 1);
+}
+
+// ─── Syntax ─────────────────────────────────────────────────────────
+
+type Ty = TName(Str) | TInt(Str) | TText(Str) | TFloat(Str) | TBytes | TMap(Grp) | TArr(Grp)
+        | TChoice(List(Ty)) | TTag(Ty) | TRange(Bool) | TCtl(Ty, Str) | TUnwrap(Str) | TGroup(Grp) | TAny;
+
+// A group's entries; `choice` when it had a group choice `//`.
+type Grp = { List(Ent) ents; Bool choice; };
+
+// occ: "", "?", "*" or "+".
+type Ent = { Str occ; Key key; Ty ty; Int line; };
+
+type Key = KNone | KBare(Str) | KText(Str) | KInt(Str) | KType(Ty);
+
+type Rule = { Str name; Grp rhs; Int line; };
+
+// A parse step: the value and the next token.
+type Pr(T) = { T v; Int at; };
+
+Result(Pr(T), Str) step(T v, Int at) { return Ok(Pr {.v = v, .at = at}); }
+
+Tok at_tok(List(Tok) ts, Int i) {
+    if (i >= ts.len()) { return tok(9, "", if (ts.len() == 0) { 0 } else { ts[ts.len() - 1].line }); }
+    return ts[i];
+}
+
+Bool is_p(List(Tok) ts, Int i, Str p) {
+    Tok t = at_tok(ts, i);
+    return t.kind == 2 && t.text == p;
+}
+
+Str fail_at(Tok t, Str msg) { return f"line {t.line}: " + msg; }
+
+Result(Int, Str) expect(List(Tok) ts, Int i, Str p) {
+    if (!is_p(ts, i, p)) { return Err(fail_at(at_tok(ts, i), "expected `" + p + "`, found " + tok_desc(at_tok(ts, i)))); }
+    return Ok(i + 1);
+}
+
+Str tok_desc(Tok t) { return if (t.kind == 9) { "the end" } else { "`" + t.text + "`" }; }
+
+// A rule begins here: a name, then `=`, `/=` or `//=`.
+Bool rule_start(List(Tok) ts, Int i) {
+    if (at_tok(ts, i).kind != 0) { return false; }
+    return is_p(ts, i + 1, "=") || is_p(ts, i + 1, "/=") || is_p(ts, i + 1, "//=") || is_p(ts, i + 1, "<");
+}
+
+Result(List(Rule), Str) parse_rules(List(Tok) ts, Int i, List(Rule) acc) {
+    Tok t = at_tok(ts, i);
+    if (t.kind == 9) { return Ok(acc); }
+    if (t.kind != 0) { return Err(fail_at(t, "expected a rule name, found " + tok_desc(t))); }
+    if (is_p(ts, i + 1, "<")) { return Err(fail_at(t, "generic rules are not supported (`" + t.text + "<...>`)")); }
+    Str op = at_tok(ts, i + 1).text;
+    if (!rule_start(ts, i)) { return Err(fail_at(t, "expected `=` after `" + t.text + "`")); }
+    if (op == "//=") { return Err(fail_at(t, "group choices (`//=`) are not supported")); }
+    Pr(Grp) g = parse_group(ts, i + 2, "")?;
+    Rule r = Rule {.name = t.text, .rhs = g.v, .line = t.line};
+    if (op == "/=") { return parse_rules(ts, g.at, extend_rule(acc, r)?); }
+    if (find_rule(acc, t.text).line > 0) { return Err(fail_at(t, "`" + t.text + "` is defined twice")); }
+    return parse_rules(ts, g.at, acc.concat([r]));
+}
+
+// `name /= T`: T joins the choices of the earlier rule.
+Result(List(Rule), Str) extend_rule(List(Rule) rules, Rule r) {
+    Int k = rule_index(rules, r.name, 0);
+    if (k < 0) { return Err(f"line {r.line}: `{r.name}` is extended with /= before it is defined"); }
+    Rule old = rules[k];
+    Option(Ty) a = rule_type(old);
+    Option(Ty) b = rule_type(r);
+    if (!has(a)) { return Err(f"line {r.line}: only a type rule can be extended with /="); }
+    if (!has(b)) { return Err(f"line {r.line}: only a type can extend `{r.name}`"); }
+    Ty ta = a else { TAny };
+    Ty tb = b else { TAny };
+    Ty joined = TChoice(alts_of(ta).concat(alts_of(tb)));
+    Ent e = Ent {.occ = "", .key = KNone, .ty = joined, .line = old.line};
+    Rule merged = Rule {.name = old.name, .rhs = Grp {.ents = [e], .choice = false}, .line = old.line};
+    return Ok(rules[0..k].concat([merged]).concat(rules[k + 1..rules.len()]));
+}
+
+Bool has(Option(Ty) o) { return match o { Some(x) => true, None => false }; }
+
+List(Ty) alts_of(Ty t) { return match t { TChoice(xs) => xs, _ => [t] }; }
+
+// Entries up to `close`, or up to the next rule when `close` is "".
+Result(Pr(Grp), Str) parse_group(List(Tok) ts, Int i, Str close) {
+    List(Ent) none = [];
+    return group_at(ts, i, close, Grp {.ents = none, .choice = false});
+}
+
+Result(Pr(Grp), Str) group_at(List(Tok) ts, Int i, Str close, Grp g) {
+    Tok t = at_tok(ts, i);
+    if (close == "" && (t.kind == 9 || rule_start(ts, i))) { return step(g, i); }
+    if (close != "" && is_p(ts, i, close)) { return step(g, i + 1); }
+    if (t.kind == 9) { return Err(fail_at(t, "expected `" + close + "`, found the end")); }
+    if (is_p(ts, i, ",")) { return group_at(ts, i + 1, close, g); }
+    if (is_p(ts, i, "//")) { return group_at(ts, i + 1, close, Grp {.ents = g.ents, .choice = true}); }
+    Pr(Ent) e = parse_entry(ts, i)?;
+    return group_at(ts, e.at, close, Grp {.ents = g.ents.concat([e.v]), .choice = g.choice});
+}
+
+Result(Pr(Ent), Str) parse_entry(List(Tok) ts, Int i) {
+    Pr(Str) o = parse_occ(ts, i);
+    Int j = o.at;
+    Tok t = at_tok(ts, j);
+    Bool colon = is_p(ts, j + 1, ":");
+    if (t.kind == 0 && colon) { return entry_value(ts, j + 2, o.v, KBare(t.text), t.line); }
+    if (t.kind == 4 && colon) { return entry_value(ts, j + 2, o.v, KText(t.text), t.line); }
+    if (t.kind == 1 && colon) { return entry_value(ts, j + 2, o.v, KInt(t.text), t.line); }
+    if (is_p(ts, j, "(")) {
+        Pr(Grp) g = parse_group(ts, j + 1, ")")?;
+        return step(Ent {.occ = o.v, .key = KNone, .ty = TGroup(g.v), .line = t.line}, g.at);
+    }
+    Pr(Ty) first = parse_type1(ts, j)?;
+    Int k = if (is_p(ts, first.at, "^")) { first.at + 1 } else { first.at };
+    if (is_p(ts, k, "=>")) { return entry_value(ts, k + 1, o.v, key_of(first.v), t.line); }
+    Pr(Ty) whole = type_rest(ts, first.at, [first.v])?;
+    return step(Ent {.occ = o.v, .key = KNone, .ty = whole.v, .line = t.line}, whole.at);
+}
+
+Key key_of(Ty t) { return match t { TInt(n) => KInt(n), TText(s) => KText(s), _ => KType(t) }; }
+
+Result(Pr(Ent), Str) entry_value(List(Tok) ts, Int i, Str occ, Key key, Int line) {
+    Pr(Ty) t = parse_type(ts, i)?;
+    return step(Ent {.occ = occ, .key = key, .ty = t.v, .line = line}, t.at);
+}
+
+// `?`, `*`, `+`, `n*m`, `n*` or `*m`; "" when none.
+Pr(Str) parse_occ(List(Tok) ts, Int i) {
+    if (is_p(ts, i, "?")) { return Pr {.v = "?", .at = i + 1}; }
+    if (is_p(ts, i, "+")) { return Pr {.v = "+", .at = i + 1}; }
+    Bool lead = at_tok(ts, i).kind == 1 && is_p(ts, i + 1, "*");
+    Int star = if (lead) { i + 1 } else { i };
+    if (!is_p(ts, star, "*")) { return Pr {.v = "", .at = i}; }
+    Int after = if (at_tok(ts, star + 1).kind == 1 && !is_p(ts, star + 2, ":")) { star + 2 } else { star + 1 };
+    // `1*` or `1*n` is at least one.
+    Str v = if (lead && at_tok(ts, i).text != "0") { "+" } else { "*" };
+    return Pr {.v = v, .at = after};
+}
+
+Result(Pr(Ty), Str) parse_type(List(Tok) ts, Int i) {
+    Pr(Ty) first = parse_type1(ts, i)?;
+    return type_rest(ts, first.at, [first.v]);
+}
+
+Result(Pr(Ty), Str) type_rest(List(Tok) ts, Int i, List(Ty) alts) {
+    if (is_p(ts, i, "/")) {
+        Pr(Ty) next = parse_type1(ts, i + 1)?;
+        return type_rest(ts, next.at, alts.concat([next.v]));
+    }
+    if (alts.len() == 1) { return step(alts[0], i); }
+    return step(TChoice(alts), i);
+}
+
+Result(Pr(Ty), Str) parse_type1(List(Tok) ts, Int i) {
+    Pr(Ty) t = parse_type2(ts, i)?;
+    if (is_p(ts, t.at, "..") || is_p(ts, t.at, "...")) {
+        Pr(Ty) hi = parse_type2(ts, t.at + 1)?;
+        return step(TRange(is_float(t.v) || is_float(hi.v)), hi.at);
+    }
+    Tok c = at_tok(ts, t.at);
+    if (c.kind == 6) {
+        Pr(Ty) arg = parse_type2(ts, t.at + 1)?;
+        return step(TCtl(t.v, c.text), arg.at);
+    }
+    return Ok(t);
+}
+
+Bool is_float(Ty t) { return match t { TFloat(x) => true, _ => false }; }
+
+Result(Pr(Ty), Str) parse_type2(List(Tok) ts, Int i) {
+    Tok t = at_tok(ts, i);
+    if (t.kind == 1) { return step(number_ty(t.text), i + 1); }
+    if (t.kind == 4) { return step(TText(t.text), i + 1); }
+    if (t.kind == 5) { return step(TBytes, i + 1); }
+    if (t.kind == 0) {
+        if (is_p(ts, i + 1, "<")) { return Err(fail_at(t, "generic arguments are not supported (`" + t.text + "<...>`)")); }
+        return step(TName(t.text), i + 1);
+    }
+    if (is_p(ts, i, "(")) {
+        Pr(Ty) inner = parse_type(ts, i + 1)?;
+        Int after = expect(ts, inner.at, ")")?;
+        return step(inner.v, after);
+    }
+    if (is_p(ts, i, "{")) {
+        Pr(Grp) g = parse_group(ts, i + 1, "}")?;
+        return step(TMap(g.v), g.at);
+    }
+    if (is_p(ts, i, "[")) {
+        Pr(Grp) g2 = parse_group(ts, i + 1, "]")?;
+        return step(TArr(g2.v), g2.at);
+    }
+    if (is_p(ts, i, "~")) {
+        Tok n = at_tok(ts, i + 1);
+        if (n.kind != 0) { return Err(fail_at(n, "expected a rule name after `~`")); }
+        return step(TUnwrap(n.text), i + 2);
+    }
+    if (is_p(ts, i, "&")) { return Err(fail_at(t, "choices from groups (`&`) are not supported")); }
+    if (is_p(ts, i, "#")) { return parse_major(ts, i + 1); }
+    return Err(fail_at(t, "expected a type, found " + tok_desc(t)));
+}
+
+Ty number_ty(Str text) {
+    Bool hex = str_starts_with(text, "0x") || str_starts_with(text, "-0x") || str_starts_with(text, "0b");
+    if (!hex && (str_contains(text, ".") || str_contains(text, "e") || str_contains(text, "E"))) { return TFloat(text); }
+    return TInt(text);
+}
+
+// `#`, `#M`, `#M.n` and `#6.n(T)`.
+Result(Pr(Ty), Str) parse_major(List(Tok) ts, Int i) {
+    Tok n = at_tok(ts, i);
+    if (n.kind != 1) { return step(TAny, i); }
+    Str major = str_split(n.text, ".")[0];
+    Str minor = if (str_contains(n.text, ".")) { str_split(n.text, ".")[1] } else { "" };
+    if (major == "6") {
+        if (!is_p(ts, i + 1, "(")) { return step(TAny, i + 1); }
+        Pr(Ty) inner = parse_type(ts, i + 2)?;
+        Int after = expect(ts, inner.at, ")")?;
+        return step(TTag(inner.v), after);
+    }
+    Ty t = if (major == "0") { TName("uint") } else { if (major == "1") { TName("nint") } else { if (major == "2") { TName("bstr") } else { if (major == "3") { TName("tstr") } else { major7(minor) } } } };
+    return step(t, i + 1);
+}
+
+Ty major7(Str minor) {
+    if (minor == "20" || minor == "21") { return TName("bool"); }
+    if (minor == "22") { return TName("null"); }
+    if (minor == "25" || minor == "26" || minor == "27") { return TName("float"); }
+    return TAny;
+}
+
+// ─── Rules ──────────────────────────────────────────────────────────
+
+Int rule_index(List(Rule) rules, Str name, Int i) {
+    if (i >= rules.len()) { return 0 - 1; }
+    if (rules[i].name == name) { return i; }
+    return rule_index(rules, name, i + 1);
+}
+
+// The rule, or one with line 0 when there is none.
+Rule find_rule(List(Rule) rules, Str name) {
+    Int k = rule_index(rules, name, 0);
+    if (k < 0) {
+        List(Ent) none = [];
+        return Rule {.name = "", .rhs = Grp {.ents = none, .choice = false}, .line = 0};
+    }
+    return rules[k];
+}
+
+// A type rule's type; None for a group rule.
+Option(Ty) rule_type(Rule r) {
+    if (r.rhs.choice || r.rhs.ents.len() != 1) { return None; }
+    Ent e = r.rhs.ents[0];
+    if (e.occ != "") { return None; }
+    Key k = e.key;
+    Bool keyless = match k { KNone => true, _ => false };
+    if (!keyless) { return None; }
+    Ty t = e.ty;
+    return match t { TGroup(g) => None, _ => Some(t) };
+}
+
+// A literal: a rule like `alg = 1` names a value, not a type.
+Bool is_literal(Ty t) { return match t { TInt(x) => true, TText(x) => true, TFloat(x) => true, _ => false }; }
+
+Str literal_text(Ty t) {
+    return match t { TInt(x) => int_text(x), TText(x) => x, TFloat(x) => x, _ => "" };
+}
+
+// An integer literal's decimal text, as resid-cbor's integer keys spell it.
+Str int_text(Str s) {
+    if (str_starts_with(s, "0x")) { return f"{hex_value(s, 2, 0)}"; }
+    if (str_starts_with(s, "-0x")) { return f"{0 - hex_value(s, 3, 0)}"; }
+    if (str_starts_with(s, "0b")) { return f"{bin_value(s, 2, 0)}"; }
+    return f"{str_parse_int(s)}";
+}
+
+Int hex_value(Str s, Int i, Int acc) {
+    if (i >= str_len(s)) { return acc; }
+    Int c = str_char_at(s, i);
+    Int d = if (is_digit(c)) { c - 48 } else { if (c >= 97) { c - 87 } else { c - 55 } };
+    return hex_value(s, i + 1, acc * 16 + d);
+}
+
+Int bin_value(Str s, Int i, Int acc) {
+    if (i >= str_len(s)) { return acc; }
+    return bin_value(s, i + 1, acc * 2 + (str_char_at(s, i) - 48));
+}
+
+// The literal a value rule names, if `name` is one.
+Option(Ty) value_rule(List(Rule) rules, Str name) {
+    Rule r = find_rule(rules, name);
+    if (r.line == 0) { return None; }
+    return match rule_type(r) { Some(t) => if (is_literal(t)) { Some(t) } else { None }, None => None };
+}
+
+// A group's entries with group references, parenthesized groups and
+// unwrapped (`~`) rules replaced by their own entries. An optional group
+// makes each of its entries optional.
+Result(List(Ent), Str) flatten(List(Rule) rules, List(Ent) ents, Int i, Int depth, List(Ent) acc) {
+    if (i >= ents.len()) { return Ok(acc); }
+    if (depth > 32) { return Err(f"line {ents[0].line}: groups include each other without end"); }
+    Ent e = ents[i];
+    Key k = e.key;
+    Bool keyless = match k { KNone => true, _ => false };
+    if (!keyless) { return flatten(rules, ents, i + 1, depth, acc.concat([e])); }
+    List(Ent) inner = inlined(rules, e)?;
+    if (inner.len() == 0 && !is_inlined(rules, e)) { return flatten(rules, ents, i + 1, depth, acc.concat([e])); }
+    List(Ent) none = [];
+    List(Ent) flat = flatten(rules, optional_all(inner, e.occ, 0, none), 0, depth + 1, none)?;
+    return flatten(rules, ents, i + 1, depth, acc.concat(flat));
+}
+
+// Whether a keyless entry stands for other entries.
+Bool is_inlined(List(Rule) rules, Ent e) {
+    Ty t = e.ty;
+    return match t {
+        TGroup(g) => true,
+        TUnwrap(n) => true,
+        TName(n) => is_group_rule(rules, n),
+        _ => false
+    };
+}
+
+Bool is_group_rule(List(Rule) rules, Str name) {
+    Rule r = find_rule(rules, name);
+    if (r.line == 0) { return false; }
+    return match rule_type(r) { Some(t) => false, None => true };
+}
+
+Result(List(Ent), Str) inlined(List(Rule) rules, Ent e) {
+    List(Ent) none = [];
+    Ty t = e.ty;
+    return match t {
+        TGroup(g) => group_ents(g, e.line),
+        TUnwrap(n) => unwrap_ents(rules, n, e.line),
+        TName(n) => if (is_group_rule(rules, n)) { group_ents(find_rule(rules, n).rhs, e.line) } else { Ok(none) },
+        _ => Ok(none)
+    };
+}
+
+Result(List(Ent), Str) group_ents(Grp g, Int line) {
+    if (g.choice) { return Err(f"line {line}: group choices (`//`) are not supported"); }
+    return Ok(g.ents);
+}
+
+// `~name`: the entries of the map or array `name` is.
+Result(List(Ent), Str) unwrap_ents(List(Rule) rules, Str name, Int line) {
+    Rule r = find_rule(rules, name);
+    if (r.line == 0) { return Err(f"line {line}: `~{name}` names no rule"); }
+    Option(Ty) ot = rule_type(r);
+    if (!has(ot)) { return group_ents(r.rhs, line); }
+    Ty t = ot else { TAny };
+    return match t {
+        TMap(g) => group_ents(g, line),
+        TArr(g) => group_ents(g, line),
+        _ => Err(f"line {line}: `~{name}` unwraps a rule that is not a map or an array")
+    };
+}
+
+List(Ent) optional_all(List(Ent) ents, Str occ, Int i, List(Ent) acc) {
+    if (i >= ents.len()) { return acc; }
+    Ent e = ents[i];
+    Str o = if (occ == "?" || occ == "*") { if (e.occ == "") { "?" } else { e.occ } } else { e.occ };
+    return optional_all(ents, occ, i + 1, acc.concat([Ent {.occ = o, .key = e.key, .ty = e.ty, .line = e.line}]));
+}
+
+// ─── Names ──────────────────────────────────────────────────────────
+
+// Resid's reserved words, which a field cannot be named.
+List(Str) keywords() {
+    return ["type", "if", "else", "match", "return", "for", "in", "lambda", "import", "pub", "as",
+            "behavior", "using", "rt", "true", "false", "test", "spawn", "sandbox", "while", "let",
+            "known", "todo", "requires", "needs", "and", "or", "not", "secret", "declassify"];
+}
+
+// The types a rule name must not take.
+List(Str) taken_types() {
+    return ["Int", "UInt", "Float", "Str", "Bool", "List", "Map", "Set", "Option", "Result", "Value",
+            "ByteBuf", "Unit", "Bytes", "Dec", "Vec", "Some", "None", "Ok", "Err", "SerialError", "Parsed"];
+}
+
+// The words of a CDDL name: split at `-`, `_`, `.`, `@`, `$` and where a
+// lowercase letter meets an uppercase one.
+List(Str) words(Str s) { return words_at(s, 0, "", []); }
+
+List(Str) words_at(Str s, Int i, Str cur, List(Str) acc) {
+    if (i >= str_len(s)) { return if (cur == "") { acc } else { acc.concat([cur]) }; }
+    Int c = str_char_at(s, i);
+    if (!is_alpha(c) && !is_digit(c)) {
+        return words_at(s, i + 1, "", if (cur == "") { acc } else { acc.concat([cur]) });
+    }
+    Bool upper = c >= 65 && c <= 90;
+    Int prev = if (i > 0) { str_char_at(s, i - 1) } else { 0 };
+    Bool split = upper && prev >= 97 && prev <= 122;
+    if (split && cur != "") { return words_at(s, i + 1, str_from_code(c), acc.concat([cur])); }
+    return words_at(s, i + 1, cur + str_from_code(c), acc);
+}
+
+Str snake(Str s) { return str_to_lower(str_join(words(s), "_")); }
+
+Str pascal(Str s) { return pascal_at(words(s), 0, ""); }
+
+Str pascal_at(List(Str) ws, Int i, Str acc) {
+    if (i >= ws.len()) { return acc; }
+    Str w = ws[i];
+    Str head = str_to_upper(str_slice(w, 0, 1));
+    return pascal_at(ws, i + 1, acc + head + str_slice(w, 1, str_len(w)));
+}
+
+// A rule's Resid type name.
+Str type_name(Str rule) {
+    Str p = pascal(rule);
+    Str base = if (p == "") { "Rule" } else { if (is_digit(str_char_at(p, 0))) { "T" + p } else { p } };
+    if (str_len(base) == 1 || contains(taken_types(), base)) { return base + "Type"; }
+    return base;
+}
+
+// A field's Resid name for a key's wire text.
+Str field_name(Str wire) {
+    Str s = snake(wire);
+    if (s == "") { return "field"; }
+    Str lead = if (is_digit(str_char_at(s, 0))) { "f_" + s } else { s };
+    return if (contains(keywords(), lead)) { lead + "_" } else { lead };
+}
+
+// An integer key with no name to go by: key_1, key_minus_7.
+Str int_field(Str dec) { return if (str_starts_with(dec, "-")) { "key_minus_" + str_slice(dec, 1, str_len(dec)) } else { "key_" + dec }; }
+
+// A variant for a literal: Alg + Minus7, Alg + Es256.
+Str literal_variant(Str enum_name, Ty t) {
+    Str text = literal_text(t);
+    if (match t { TText(x) => false, _ => true }) {
+        return enum_name + (if (str_starts_with(text, "-")) { "Minus" + str_replace(str_slice(text, 1, str_len(text)), ".", "_") } else { "V" + str_replace(text, ".", "_") });
+    }
+    Str p = pascal(text);
+    return enum_name + (if (p == "") { "Empty" } else { if (is_digit(str_char_at(p, 0))) { "V" + p } else { p } });
+}
+
+Bool contains(List(Str) xs, Str x) { return contains_at(xs, x, 0); }
+
+Bool contains_at(List(Str) xs, Str x, Int i) {
+    if (i >= xs.len()) { return false; }
+    if (xs[i] == x) { return true; }
+    return contains_at(xs, x, i + 1);
+}
+
+Str quoted(Str s) { return "\"" + str_replace(str_replace(s, "\\", "\\\\"), "\"", "\\\"") + "\""; }
+
+// ─── Types ──────────────────────────────────────────────────────────
+
+// A Resid type expression and the declarations it needed made.
+type Rt = { Str text; List(Str) decls; };
+
+Rt rt_of(Str text) {
+    List(Str) none = [];
+    return Rt {.text = text, .decls = none};
+}
+
+Str prelude(Str n) {
+    if (n == "any" || n == "cbor-any") { return "Value"; }
+    if (n == "uint") { return "UInt(64)"; }
+    if (n == "int" || n == "nint" || n == "time") { return "Int"; }
+    if (n == "integer" || n == "bigint" || n == "bignint") { return "Int(128)"; }
+    if (n == "unsigned" || n == "biguint") { return "UInt(128)"; }
+    if (n == "bstr" || n == "bytes" || n == "encoded-cbor" || n == "eb64url" || n == "eb64legacy" || n == "eb16") { return "ByteBuf"; }
+    if (n == "tstr" || n == "text" || n == "tdate" || n == "uri" || n == "b64url" || n == "b64legacy" || n == "regexp" || n == "mime-message") { return "Str"; }
+    if (n == "bool" || n == "true" || n == "false") { return "Bool"; }
+    if (n == "float" || n == "float16" || n == "float32" || n == "float64" || n == "float16-32" || n == "float32-64" || n == "number") { return "Float"; }
+    if (n == "null" || n == "nil" || n == "undefined") { return "Unit"; }
+    return "";
+}
+
+Bool is_nil(Ty t) { return match t { TName(n) => n == "nil" || n == "null", _ => false }; }
+
+List(Ty) non_nil(List(Ty) xs, Int i, List(Ty) acc) {
+    if (i >= xs.len()) { return acc; }
+    return non_nil(xs, i + 1, if (is_nil(xs[i])) { acc } else { acc.concat([xs[i]]) });
+}
+
+Bool all_lit(List(Ty) xs, Int i) {
+    if (i >= xs.len()) { return true; }
+    return is_literal(xs[i]) && all_lit(xs, i + 1);
+}
+
+Bool any_lit(List(Ty) xs, Int i) {
+    if (i >= xs.len()) { return false; }
+    return is_literal(xs[i]) || any_lit(xs, i + 1);
+}
+
+// `{ * K => V }`: one computed key, repeated.
+Bool map_shaped(List(Ent) ents) {
+    if (ents.len() != 1) { return false; }
+    Ent e = ents[0];
+    Key k = e.key;
+    return (e.occ == "*" || e.occ == "+") && match k { KType(t) => true, _ => false };
+}
+
+// `[ * T ]`: one entry, repeated.
+Bool list_shaped(List(Ent) ents) { return ents.len() == 1 && (ents[0].occ == "*" || ents[0].occ == "+"); }
+
+// Whether `t`, as a rule, declares a Resid type of its own (a record or an
+// enum) rather than standing for one.
+Result(Bool, Str) declares(List(Rule) rules, Ty t, Int line) {
+    List(Ent) none = [];
+    return match t {
+        TMap(g) => Ok(!map_shaped(flatten(rules, (group_ents(g, line))?, 0, 0, none)?)),
+        TArr(g) => Ok(!list_shaped(flatten(rules, (group_ents(g, line))?, 0, 0, none)?)),
+        TChoice(xs) => Ok(non_nil(xs, 0, []).len() > 1 && same_simple(non_nil(xs, 0, [])) == ""),
+        _ => Ok(false)
+    };
+}
+
+// The one Resid type every choice is, when each is a prelude type (perhaps
+// tagged or constrained): `bstr .cbor h / bstr .size 0` is ByteBuf, `true /
+// false` is Bool. "" when they differ or one is not that simple.
+Str same_simple(List(Ty) xs) {
+    if (xs.len() == 0) { return ""; }
+    Str first = simple_text(xs[0]);
+    return if (first != "" && all_simple(xs, first, 1)) { first } else { "" };
+}
+
+Bool all_simple(List(Ty) xs, Str want, Int i) {
+    if (i >= xs.len()) { return true; }
+    return simple_text(xs[i]) == want && all_simple(xs, want, i + 1);
+}
+
+Str simple_text(Ty t) {
+    return match t {
+        TName(n) => prelude(n),
+        TBytes => "ByteBuf",
+        TRange(f) => if (f) { "Float" } else { "Int" },
+        TTag(x) => simple_text(x),
+        TCtl(b, op) => if (op == ".cbor" || op == ".cborseq") { "ByteBuf" } else { simple_text(b) },
+        _ => ""
+    };
+}
+
+// The Resid type for `t`; `ctx` names a type `t` has to declare.
+Result(Rt, Str) to_type(List(Rule) rules, Ty t, Str ctx, Int line, Int depth) {
+    if (depth > 32) { return Err(f"line {line}: rules refer to each other without a type in between"); }
+    return match t {
+        TName(n) => name_type(rules, n, line, depth),
+        TInt(x) => Ok(rt_of("Int")),
+        TText(x) => Ok(rt_of("Str")),
+        TFloat(x) => Ok(rt_of("Float")),
+        TBytes => Ok(rt_of("ByteBuf")),
+        TAny => Ok(rt_of("Value")),
+        TRange(f) => Ok(rt_of(if (f) { "Float" } else { "Int" })),
+        TTag(inner) => to_type(rules, inner, ctx, line, depth + 1),
+        TCtl(base, op) => if (op == ".cbor" || op == ".cborseq") { Ok(rt_of("ByteBuf")) } else { to_type(rules, base, ctx, line, depth + 1) },
+        TUnwrap(n) => Err(f"line {line}: `~{n}` is only meaningful inside a map or an array"),
+        TGroup(g) => group_type(rules, g, ctx, line, depth),
+        TMap(g) => map_type(rules, g, ctx, line),
+        TArr(g) => array_type(rules, g, ctx, line),
+        TChoice(xs) => choice_type(rules, xs, ctx, line)
+    };
+}
+
+// `( T )` used as a type.
+Result(Rt, Str) group_type(List(Rule) rules, Grp g, Str ctx, Int line, Int depth) {
+    if (g.choice || g.ents.len() != 1) { return Err(f"line {line}: a group is used where a type belongs"); }
+    return to_type(rules, g.ents[0].ty, ctx, line, depth + 1);
+}
+
+Result(Rt, Str) name_type(List(Rule) rules, Str n, Int line, Int depth) {
+    Str p = prelude(n);
+    if (p != "") { return Ok(rt_of(p)); }
+    Rule r = find_rule(rules, n);
+    if (r.line == 0) { return Err(f"line {line}: `{n}` names no rule"); }
+    Option(Ty) ot = rule_type(r);
+    if (!has(ot)) { return Err(f"line {line}: the group `{n}` is used where a type belongs"); }
+    Ty t = ot else { TAny };
+    if (is_literal(t)) { return to_type(rules, t, "", line, depth + 1); }
+    Bool own = declares(rules, t, r.line)?;
+    if (!own) { return to_type(rules, t, type_name(n), line, depth + 1); }
+    // A choice with nil declares the enum of the rest; the nil is the Option.
+    Bool nil = match t { TChoice(xs) => non_nil(xs, 0, []).len() < xs.len(), _ => false };
+    return Ok(rt_of(if (nil) { "Option(" + type_name(n) + ")" } else { type_name(n) }));
+}
+
+Result(Rt, Str) map_type(List(Rule) rules, Grp g, Str ctx, Int line) {
+    List(Ent) none = [];
+    List(Ent) ents = flatten(rules, (group_ents(g, line))?, 0, 0, none)?;
+    if (map_shaped(ents)) {
+        Ent e = ents[0];
+        Key key = e.key;
+        Ty kt = match key { KType(x) => x, _ => TAny };
+        Rt k = to_type(rules, kt, ctx + "Key", line, 0)?;
+        Rt v = to_type(rules, e.ty, ctx + "Value", line, 0)?;
+        return Ok(Rt {.text = "Map(" + k.text + ", " + v.text + ")", .decls = k.decls.concat(v.decls)});
+    }
+    List(Str) d = record_decl(rules, ents, ctx, line)?;
+    return Ok(Rt {.text = ctx, .decls = d});
+}
+
+Result(Rt, Str) array_type(List(Rule) rules, Grp g, Str ctx, Int line) {
+    List(Ent) none = [];
+    List(Ent) ents = flatten(rules, (group_ents(g, line))?, 0, 0, none)?;
+    if (list_shaped(ents)) {
+        Rt el = to_type(rules, ents[0].ty, ctx + "Item", line, 0)?;
+        return Ok(Rt {.text = "List(" + el.text + ")", .decls = el.decls});
+    }
+    List(Str) d = tuple_decl(rules, ents, ctx, line)?;
+    return Ok(Rt {.text = ctx, .decls = d});
+}
+
+Result(Rt, Str) choice_type(List(Rule) rules, List(Ty) xs, Str ctx, Int line) {
+    List(Ty) rest = non_nil(xs, 0, []);
+    Bool nil = rest.len() < xs.len();
+    if (rest.len() == 0) { return Ok(rt_of("Unit")); }
+    Rt inner = if (rest.len() == 1) { (to_type(rules, rest[0], ctx, line, 0))? } else { if (same_simple(rest) != "") { rt_of(same_simple(rest)) } else { Rt {.text = ctx, .decls = (enum_decl(rules, rest, ctx, line))?} } };
+    return Ok(Rt {.text = if (nil) { "Option(" + inner.text + ")" } else { inner.text }, .decls = inner.decls});
+}
+
+// ─── Declarations ───────────────────────────────────────────────────
+
+// A record for a map. `absent` is filled in by the caller's prefix.
+Result(List(Str), Str) record_decl(List(Rule) rules, List(Ent) ents, Str name, Int line) {
+    if (ents.len() == 0) { return Ok(["//@ serial(transparent)", "type " + name + " = { Map(Str, Value) value; };", ""]); }
+    List(Str) none = [];
+    Fields fs = fields_at(rules, ents, name, 0, Fields {.lines = none, .decls = none, .names = none})?;
+    if (fs.names.len() == 0) { return Ok(["//@ serial(transparent)", "type " + name + " = { Map(Str, Value) value; };", ""]); }
+    List(Str) head = ["//@ serial", "type " + name + " = {"];
+    return Ok(head.concat(fs.lines).concat(["};", ""]).concat(fs.decls));
+}
+
+type Fields = { List(Str) lines; List(Str) decls; List(Str) names; };
+
+Result(Fields, Str) fields_at(List(Rule) rules, List(Ent) ents, Str owner, Int i, Fields acc) {
+    if (i >= ents.len()) { return Ok(acc); }
+    Ent e = ents[i];
+    Key key = e.key;
+    Ty kt = match key { KType(x) => x, _ => TAny };
+    Bool computed = match key { KType(x) => true, _ => false };
+    Option(Ty) named = match kt { TName(n) => value_rule(rules, n), _ => None };
+    Bool named_value = match named { Some(x) => true, None => false };
+    Ty nv = named else { TAny };
+    // `* tstr => any` and the like: other keys, skipped when read.
+    if (computed && !named_value) {
+        if (e.occ == "*" || e.occ == "+") { return fields_at(rules, ents, owner, i + 1, acc); }
+        return Err(f"line {e.line}: a key computed from a type needs `*` (a map of them), or a literal key");
+    }
+    if (match key { KNone => true, _ => false }) { return Err(f"line {e.line}: a map member needs a key"); }
+    Str wire = match key {
+        KBare(s) => s,
+        KText(s) => s,
+        KInt(s) => int_text(s),
+        KType(x) => literal_text(nv),
+        KNone => ""
+    };
+    Str kname = match kt { TName(n) => n, _ => "" };
+    Str base = match key {
+        KInt(s) => int_field(int_text(s)),
+        KType(x) => if (is_int_lit(nv)) { field_name(strip_label(kname)) } else { field_name(wire) },
+        _ => field_name(wire)
+    };
+    if (contains(acc.names, base)) { return Err(f"line {e.line}: two members of `{owner}` are both named `{base}`"); }
+    Rt t = to_type(rules, e.ty, owner + pascal(base), e.line, 0)?;
+    Bool optional = e.occ == "?" || e.occ == "*";
+    // `? k: T / nil` is one Option: absent and null both read as None.
+    Bool wrap = optional && !str_starts_with(t.text, "Option(");
+    Str ftype = if (wrap) { "Option(" + t.text + ")" } else { t.text };
+    List(Str) no_notes = [];
+    List(Str) renamed = if (base != wire) { ["rename = " + quoted(wire)] } else { no_notes };
+    List(Str) notes = if (optional) { renamed.concat(["skip_encoding_if = \"@absent\""]) } else { renamed };
+    Str field = "    " + ftype + " " + base + ";";
+    Str line = if (notes.len() == 0) { field } else { pad(field, 40) + "//@ " + str_join(notes, ", ") };
+    return fields_at(rules, ents, owner, i + 1, Fields {.lines = acc.lines.concat([line]), .decls = acc.decls.concat(t.decls), .names = acc.names.concat([base])});
+}
+
+// `alg-label` names the member `alg`.
+Bool is_int_lit(Ty t) { return match t { TInt(x) => true, _ => false }; }
+
+Str strip_label(Str n) {
+    if (str_ends_with(n, "-label")) { return str_slice(n, 0, str_len(n) - 6); }
+    if (str_ends_with(n, "_label")) { return str_slice(n, 0, str_len(n) - 6); }
+    return n;
+}
+
+Str pad(Str s, Int width) {
+    Int n = str_len(s);
+    return if (n + 1 >= width) { s + " " } else { s + str_repeat(" ", width - n) };
+}
+
+// A record written as an array, with the instances that write it so.
+Result(List(Str), Str) tuple_decl(List(Rule) rules, List(Ent) ents, Str name, Int line) {
+    List(Str) none = [];
+    Tuple tu = tuple_at(rules, ents, name, 0, Tuple {.fields = none, .types = none, .decls = none})?;
+    Int n = tu.fields.len();
+    Str fname = "cddl_" + snake(name);
+    List(Str) head = ["// An array of " + f"{n}" + " in CDDL: a record written as a sequence, in this order.", "type " + name + " = {"];
+    List(Str) body = tuple_lines(tu, 0, []);
+    List(Str) enc = ["", "@needs(Encoder(F))", "pub Result(F, SerialError) " + fname + "_encode(" + name + " v, F s) {", f"    F s0 = write_seq_begin(s, {n})?;"]
+        .concat(enc_lines(tu, 0, []))
+        .concat([f"    return write_seq_end(s{n});", "}", "Encode(" + name + ", F) = " + fname + "_encode;"]);
+    List(Str) dec = ["", "@needs(Decoder(F))", "pub Result(Parsed(" + name + ", F), SerialError) " + fname + "_decode(F s) {", "    Parsed(Int, F) len = read_seq_begin(s)?;"]
+        .concat(dec_lines(tu, 0, []))
+        .concat([f"    F done = cddl_seq_end({prev_rest(n)}, {n})?;", "    return parsed(" + name + " {" + str_join(inits(tu, 0, []), ", ") + "}, done);", "}", "Decode(" + name + ", F) = " + fname + "_decode;", ""]);
+    return Ok(head.concat(body).concat(["};"]).concat(enc).concat(dec).concat(tu.decls));
+}
+
+type Tuple = { List(Str) fields; List(Str) types; List(Str) decls; };
+
+Result(Tuple, Str) tuple_at(List(Rule) rules, List(Ent) ents, Str owner, Int i, Tuple acc) {
+    if (i >= ents.len()) { return Ok(acc); }
+    Ent e = ents[i];
+    if (e.occ != "") { return Err(f"line {e.line}: optional or repeated members of a fixed array are not supported"); }
+    Key key = e.key;
+    Str base = match key { KBare(s) => field_name(s), KText(s) => field_name(s), _ => f"item{i}" };
+    Str fname = if (contains(acc.fields, base)) { base + f"_{i}" } else { base };
+    Rt t = to_type(rules, e.ty, owner + pascal(fname), e.line, 0)?;
+    return tuple_at(rules, ents, owner, i + 1, Tuple {.fields = acc.fields.concat([fname]), .types = acc.types.concat([t.text]), .decls = acc.decls.concat(t.decls)});
+}
+
+List(Str) tuple_lines(Tuple tu, Int i, List(Str) acc) {
+    if (i >= tu.fields.len()) { return acc; }
+    return tuple_lines(tu, i + 1, acc.concat(["    " + tu.types[i] + " " + tu.fields[i] + ";"]));
+}
+
+List(Str) enc_lines(Tuple tu, Int i, List(Str) acc) {
+    if (i >= tu.fields.len()) { return acc; }
+    return enc_lines(tu, i + 1, acc.concat([f"    F s{i + 1} = write_elem(s{i}, {i}, v." + tu.fields[i] + ")?;"]));
+}
+
+List(Str) dec_lines(Tuple tu, Int i, List(Str) acc) {
+    if (i >= tu.fields.len()) { return acc; }
+    Int n = tu.fields.len();
+    return dec_lines(tu, i + 1, acc.concat(["    Parsed(" + tu.types[i] + f", F) p{i} = cddl_elem({prev_rest(i)}, {i}, {n})?;"]));
+}
+
+// The state after element i - 1: the sequence's head for the first.
+Str prev_rest(Int i) { return if (i == 0) { "len.rest" } else { f"p{i - 1}.rest" }; }
+
+List(Str) inits(Tuple tu, Int i, List(Str) acc) {
+    if (i >= tu.fields.len()) { return acc; }
+    return inits(tu, i + 1, acc.concat(["." + tu.fields[i] + f" = p{i}.value"]));
+}
+
+// An enum: unit variants for literal choices, otherwise one variant per
+// choice, untagged.
+Result(List(Str), Str) enum_decl(List(Rule) rules, List(Ty) xs, Str name, Int line) {
+    if (all_lit(xs, 0)) {
+        List(Str) vs = literal_lines(xs, name, 0, [], [])?;
+        return Ok(["//@ serial", "type " + name + " ="].concat(vs).concat([""]));
+    }
+    if (any_lit(xs, 0)) { return Err(f"line {line}: a choice mixes literal values with types"); }
+    List(Str) none = [];
+    Variants vs2 = variants_at(rules, xs, name, line, 0, Variants {.lines = none, .decls = none, .names = none})?;
+    return Ok(["//@ serial(untagged)", "type " + name + " ="].concat(close_variants(vs2.lines, 0, [])).concat([""]).concat(vs2.decls));
+}
+
+Result(List(Str), Str) literal_lines(List(Ty) xs, Str name, Int i, List(Str) names, List(Str) acc) {
+    if (i >= xs.len()) { return Ok(acc); }
+    Str v = literal_variant(name, xs[i]);
+    if (contains(names, v)) { return Err(f"`{name}` has the value " + literal_text(xs[i]) + " twice"); }
+    Str lead = if (i == 0) { "    " } else { "  | " };
+    Str end = if (i + 1 == xs.len()) { ";" } else { "" };
+    return literal_lines(xs, name, i + 1, names.concat([v]), acc.concat([pad(lead + v + end, 40) + "//@ rename = " + quoted(literal_text(xs[i]))]));
+}
+
+type Variants = { List(Str) lines; List(Str) decls; List(Str) names; };
+
+Result(Variants, Str) variants_at(List(Rule) rules, List(Ty) xs, Str name, Int line, Int i, Variants acc) {
+    if (i >= xs.len()) { return Ok(acc); }
+    Ty t = xs[i];
+    Str label = match t {
+        TName(n) => pascal(n),
+        TMap(g) => "Map",
+        TArr(g) => "Array",
+        TTag(x) => "Tagged",
+        TCtl(x, op) => match x { TName(n) => pascal(n), _ => "Value" },
+        TRange(f) => "Range",
+        TBytes => "Bytes",
+        _ => "Value"
+    };
+    Str v0 = name + label;
+    Str v = if (contains(acc.names, v0)) { v0 + f"{i}" } else { v0 };
+    Rt rt = to_type(rules, t, v, line, 0)?;
+    return variants_at(rules, xs, name, line, i + 1, Variants {.lines = acc.lines.concat([v + "(" + rt.text + ")"]), .decls = acc.decls.concat(rt.decls), .names = acc.names.concat([v])});
+}
+
+List(Str) close_variants(List(Str) vs, Int i, List(Str) acc) {
+    if (i >= vs.len()) { return acc; }
+    Str lead = if (i == 0) { "    " } else { "  | " };
+    Str end = if (i + 1 == vs.len()) { ";" } else { "" };
+    return close_variants(vs, i + 1, acc.concat([lead + vs[i] + end]));
+}
+
+// What a type rule declares: its own record or enum, or a transparent
+// one-field record for a type it only names. A value rule declares nothing.
+Result(List(Str), Str) rule_decl(List(Rule) rules, Rule r) {
+    List(Str) none = [];
+    Option(Ty) ot = rule_type(r);
+    if (!has(ot)) { return Ok(none); }
+    Ty t = ot else { TAny };
+    if (is_literal(t)) { return Ok(none); }
+    Str name = type_name(r.name);
+    Bool own = declares(rules, t, r.line)?;
+    if (own) {
+        Ty inner = match t { TChoice(xs) => TChoice(non_nil(xs, 0, [])), _ => t };
+        Rt rt = to_type(rules, inner, name, r.line, 0)?;
+        return Ok(["// " + r.name + " (line " + f"{r.line}" + ")"].concat(rt.decls));
+    }
+    Rt rt2 = to_type(rules, t, name + "Value", r.line, 0)?;
+    return Ok(["// " + r.name + " (line " + f"{r.line}" + ")", "//@ serial(transparent)", "type " + name + " = { " + rt2.text + " value; };", ""].concat(rt2.decls));
+}
+
+Result(List(Str), Str) decls_at(List(Rule) rules, Int i, List(Str) acc) {
+    if (i >= rules.len()) { return Ok(acc); }
+    List(Str) d = rule_decl(rules, rules[i])?;
+    return decls_at(rules, i + 1, acc.concat(d));
+}
+
+// ─── Output ─────────────────────────────────────────────────────────
+
+Str lib_path(Str lib, Str file) {
+    if (lib == "") { return file; }
+    return if (str_ends_with(lib, "/")) { lib + file } else { lib + "/" + file };
+}
+
+Str basename(Str path) {
+    List(Str) parts = str_split(path, "/");
+    return parts[parts.len() - 1];
+}
+
+Str dirname(Str path) {
+    Int i = last_slash(path, str_len(path) - 1);
+    return if (i < 0) { "" } else { str_slice(path, 0, i + 1) };
+}
+
+Int last_slash(Str s, Int i) {
+    if (i < 0) { return 0 - 1; }
+    if (str_char_at(s, i) == 47) { return i; }
+    return last_slash(s, i - 1);
+}
+
+Str stem(Str path) {
+    Str b = basename(path);
+    return if (str_ends_with(b, ".cddl")) { str_slice(b, 0, str_len(b) - 5) } else { b };
+}
+
+type Opts = { Str input; Str output; Str lib; Str cbor; Str err; };
+
+Opts with_input(Opts o, Str v) { return Opts {.input = v, .output = o.output, .lib = o.lib, .cbor = o.cbor, .err = o.err}; }
+Opts with_output(Opts o, Str v) { return Opts {.input = o.input, .output = v, .lib = o.lib, .cbor = o.cbor, .err = o.err}; }
+Opts with_lib(Opts o, Str v) { return Opts {.input = o.input, .output = o.output, .lib = v, .cbor = o.cbor, .err = o.err}; }
+Opts with_cbor(Opts o, Str v) { return Opts {.input = o.input, .output = o.output, .lib = o.lib, .cbor = v, .err = o.err}; }
+Opts with_err(Opts o, Str v) { return Opts {.input = o.input, .output = o.output, .lib = o.lib, .cbor = o.cbor, .err = v}; }
+
+@requires(args)
+Opts parse_opts(Int i, Opts o) {
+    if (i >= args.count()) { return o; }
+    Str a = args.get(i);
+    Bool has_value = i + 1 < args.count();
+    if ((a == "-o" || a == "--lib" || a == "--cbor") && !has_value) { return with_err(o, a + " needs a value"); }
+    if (a == "-o") { return parse_opts(i + 2, with_output(o, args.get(i + 1))); }
+    if (a == "--lib") { return parse_opts(i + 2, with_lib(o, args.get(i + 1))); }
+    if (a == "--cbor") { return parse_opts(i + 2, with_cbor(o, args.get(i + 1))); }
+    if (str_starts_with(a, "-")) { return with_err(o, "unknown option " + a); }
+    return parse_opts(i + 1, with_input(o, a));
+}
+
+Str usage() { return "usage: resid-cddl [--lib DIR] [--cbor DIR] [-o OUT] FILE.cddl"; }
+
+// The Resid source for a CDDL schema, or what is wrong with it.
+pub Result(Str, Str) generate(Str src, Str input, Str lib, Str cbor) {
+    List(Rule) none = [];
+    List(Rule) rules = parse_rules(lex(src), 0, none)?;
+    if (rules.len() == 0) { return Err("no rules"); }
+    List(Str) empty = [];
+    List(Str) body = decls_at(rules, 0, empty)?;
+    Str absent = snake(stem(input)) + "_absent";
+    List(Str) head = [
+        "// Generated by resid-cddl from " + basename(input) + ". Do not edit; rerun resid-cddl to update.",
+        "// Run resid-derive over this file for the instances of the //@ serial types.",
+        "import " + quoted(lib_path(lib, "serial.resid")) + ";",
+        "import " + quoted(lib_path(lib, "value.resid")) + ";",
+        "import " + quoted(lib_path(cbor, "cddl.resid")) + ";",
+        "",
+        "// An optional member is left out when absent, not written as null.",
+        "pub Bool " + absent + "(Option(T) v) { return match v { Some(x) => false, None => true }; }",
+        ""
+    ];
+    Str text = str_join(head.concat(body), "\n");
+    return Ok(str_replace(text, "\"@absent\"", quoted(absent)));
+}
+
+@requires(args, filesystem)
+Int main() {
+    Opts o = parse_opts(1, Opts {.input = "", .output = "", .lib = "resid-serial", .cbor = "resid-cbor", .err = ""});
+    if (o.err != "" || o.input == "") {
+        eprintln(if (o.err != "") { o.err + "\n" + usage() } else { usage() });
+        return 2;
+    }
+    if (!filesystem.exists(o.input)) {
+        eprintln("resid-cddl: cannot read " + o.input);
+        return 1;
+    }
+    Str src = filesystem.read_all(o.input);
+    Result(Str, Str) g = generate(src, o.input, o.lib, o.cbor);
+    if (Err(e) = g) {
+        eprintln("resid-cddl: " + o.input + ": " + e);
+        return 1;
+    }
+    Str text = g else { "" };
+    Str out = if (o.output != "") { o.output } else { dirname(o.input) + stem(o.input) + ".resid" };
+    if (!filesystem.write_all(out, text)) {
+        eprintln("resid-cddl: cannot write " + out);
+        return 1;
+    }
+    println("resid-cddl: " + o.input + " -> " + out);
+    return 0;
+}

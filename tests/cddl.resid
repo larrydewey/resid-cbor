@@ -1,0 +1,70 @@
+// cddl.resid — types resid-cddl generated from schema.cddl, with instances
+// from resid-derive, run over CBOR: integer and text keys, optional members
+// left out, the enums, the fixed array and the transparent rules.
+
+import "../src/cbor.resid";
+import "schema_serial.resid";
+import "check.resid";
+
+Claims claims(Option(Point) origin) {
+    Map(Str, Int) none = {};
+    Option(Str) no_text = None;
+    Option(ByteBuf) no_bytes = None;
+    return Claims {
+        .iss = Some("me"), .sub = no_text, .exp = u64(1700000000), .not_before = 0 - 1,
+        .key_7 = no_bytes, .alg = AlgorithmMinus7, .tags = ["a"], .extra = none.insert("k", 2),
+        .origin = origin, .label = LabelTstr("x"), .flag = true
+    };
+}
+
+Str claims_text(Str hex) {
+    Result(Claims, SerialError) r = from_cbor_hex(hex);
+    if (Err(e) = r) { return "decode: " + error_text(e); }
+    if (Ok(c) = r) {
+        Option(Point) o = c.origin;
+        Algorithm a = c.alg;
+        Label l = c.label;
+        Str origin = match o { Some(p) => f"({p.x}, {p.y})", None => "none" };
+        Str alg = match a { AlgorithmMinus7 => "-7", AlgorithmMinus8 => "-8", AlgorithmNone => "none" };
+        Str label = match l { LabelInt(n) => f"{n}", LabelTstr(s) => s };
+        return f"{c.iss}/{c.exp}/{c.not_before}/{alg}/{c.tags}/{origin}/{label}/{c.flag}";
+    }
+    return "unreachable";
+}
+
+Str point_text(Str hex) {
+    Result(Point, SerialError) r = from_cbor_hex(hex);
+    if (Err(e) = r) { return "decode: " + error_text(e); }
+    if (Ok(p) = r) { return f"({p.x}, {p.y})"; }
+    return "unreachable";
+}
+
+Int main() {
+    Option(Point) no_origin = None;
+    Claims c = claims(no_origin);
+    Str hex = hex_text_of(to_cbor_hex(c));
+    // Keys in deterministic order: 1 ("me"), then the text keys, shorter
+    // first. sub and key 7 are None, so left out.
+    check_text("claims/hex", hex, "a801626d6563616c6726636578701a6553f10064666c6167f56474616773816161656578747261a1616b02656c6162656c61786a6e6f742d6265666f726520");
+    check_text("claims/back", claims_text(hex), "Some(\"me\")/1700000000/-1/-7/[\"a\"]/none/x/true");
+    // The output passes the deterministic check.
+    List(Int) bytes = to_cbor(c) else { [] };
+    check_text("claims/deterministic", err_of(cbor_require_deterministic(bytes)), "ok");
+
+    // The fixed array, alone and as a member.
+    check_text("point/hex", hex_text_of(to_cbor_hex(Point {.x = 1, .y = 0 - 2})), "820121");
+    check_text("point/back", point_text("820121"), "(1, -2)");
+    check_text("point/short", point_text("8101"), "decode: invalid length 1, expected an array of 2");
+    check_text("point/long", point_text("83010203"), "decode: invalid length, expected an array of 2, found more");
+    Str with_origin = hex_text_of(to_cbor_hex(claims(Some(Point {.x = 3, .y = 4}))));
+    check_text("claims/origin", claims_text(with_origin), "Some(\"me\")/1700000000/-1/-7/[\"a\"]/(3, 4)/x/true");
+    // null for `point / nil` reads as None, as absent does.
+    check_text("claims/null origin", claims_text("a901626d6563616c6726636578701a6553f10064666c6167f56474616773816161656578747261a1616b02656c6162656c6178666f726967696ef66a6e6f742d6265666f726520"), "Some(\"me\")/1700000000/-1/-7/[\"a\"]/none/x/true");
+
+    // Unknown text keys are skipped (`* tstr => any`); a missing one is not.
+    check_text("claims/missing", claims_text("a101626d65"), "decode: missing field `exp`");
+
+    // The transparent rule is its list.
+    check_text("names", hex_text_of(to_cbor_hex(Names {.value = ["a", "b"]})), "8261616162");
+    return 0;
+}

@@ -25,3 +25,18 @@ type Loose = Num(Int) | Word(Str) | Nothing;
 
 // Not annotated: left alone.
 type Plain = { Int n; };
+// Integer keys, as COSE and CWT write them: a name renamed to a decimal
+// integer goes on the wire as that integer.
+//@ serial
+type Header = {
+    Int alg;                        //@ rename = "1"
+    Str kid;                        //@ rename = "4"
+    Str note;                       //@ rename = "-1"
+    Int extra;                      //@ rename = "label"
+};
+
+//@ serial
+type Alg =
+    Es256                           //@ rename = "-7"
+  | EdDsa                           //@ rename = "-8"
+  | Named(Int);                     //@ rename = "10"

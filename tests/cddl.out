@@ -1,0 +1,12 @@
+ok   claims/hex
+ok   claims/back
+ok   claims/deterministic
+ok   point/hex
+ok   point/back
+ok   point/short
+ok   point/long
+ok   claims/origin
+ok   claims/null origin
+ok   claims/missing
+ok   names
+exit 0

@@ -1,0 +1,27 @@
+// cddl.resid — what the code resid-cddl generates calls at run time.
+//
+// A CDDL map becomes a record that resid-derive gives its instances; the
+// helpers here cover what it does not. A CDDL array with fixed positions
+// (`[ a: int, b: tstr ]`) is a record written as a sequence, which
+// resid-derive does not generate, so resid-cddl writes its instances
+// itself with cddl_elem and cddl_seq_end.
+
+import "resid-serial/serial.resid";
+
+// Element `i` of an array that must hold `want` of them.
+@needs(Decoder(F), Decode(T, F))
+pub Result(Parsed(T, F), SerialError) cddl_elem(F s, Int i, Int want) {
+    Parsed(Bool, F) more = read_seq_next(s)?;
+    if (!more.value) { return Err(invalid_length(i, f"an array of {want}")); }
+    Result(Parsed(T, F), SerialError) r = decode(more.rest);
+    return at_index(r, i);
+}
+
+// The array ends after its `want` elements.
+@needs(Decoder(F))
+pub Result(F, SerialError) cddl_seq_end(F s, Int want) {
+    Parsed(Bool, F) more = read_seq_next(s)?;
+    // Only the first element past the end is seen, so the length is not known.
+    if (more.value) { return Err(serial_error(ErrInvalidLength, f"invalid length, expected an array of {want}, found more")); }
+    return Ok(more.rest);
+}

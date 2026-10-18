@@ -1,0 +1,88 @@
+// deterministic.resid — RFC 8949 §4.2.1 core deterministic encoding: what
+// the encoder writes, and what cbor_require_deterministic accepts.
+
+import "../src/cbor.resid";
+import "check.resid";
+
+type Point = { Int x; Int y; };
+
+@needs(Encoder(F))
+Result(F, SerialError) enc_point(Point p, F s) {
+    F s1 = write_struct_begin(s, "Point", 2)?;
+    F s2 = write_named(s1, "y", p.y)?;
+    F s3 = write_named(s2, "x", p.x)?;
+    return write_struct_end(s3);
+}
+Encode(Point, F) = enc_point;
+
+// What the check says of some hex: "ok", or the rule it breaks.
+Str det(Str hex) {
+    Result(List(Int), SerialError) bs = cb_unhex(hex);
+    if (Err(e) = bs) { return error_text(e); }
+    if (Ok(b) = bs) { return err_of(cbor_require_deterministic(b)); }
+    return "unreachable";
+}
+
+Str int_det(Str hex) {
+    List(Int) bs = cb_unhex(hex) else { [] };
+    Result(Int, SerialError) r = from_cbor_deterministic(bs);
+    if (Err(e) = r) { return error_text(e); }
+    if (Ok(v) = r) { return f"{v}"; }
+    return "unreachable";
+}
+
+Int main() {
+    // Map keys sort by their encoded bytes, not by the key type's order:
+    // -1 is 0x20, after 0 (0x00), 1 (0x01) and 10 (0x0a), and 100 (0x1864)
+    // sits between 10 and -1.
+    Map(Int, Str) m0 = {};
+    Map(Int, Str) m = m0.insert(0 - 1, "m").insert(0, "z").insert(1, "o").insert(10, "t").insert(100, "h");
+    check_text("map/int keys", hex_of(to_cbor(m)), "a500617a01616f0a61741864616820616d");
+    // A shorter text key sorts first, whatever its letters.
+    Map(Str, Int) w0 = {};
+    Map(Str, Int) w = w0.insert("aa", 1).insert("b", 2);
+    check_text("map/text keys", hex_of(to_cbor(w)), "a261620262616101");
+    // A struct written y-then-x comes out x-then-y.
+    check_text("struct/sorted", hex_of(to_cbor(Point {.x = 1, .y = 2})), "a2617801617902");
+    // Nested maps sort at every level.
+    List(Map(Str, Int)) nested = [w, w];
+    check_text("nested", hex_of(to_cbor(nested)), "82a261620262616101a261620262616101");
+    CborOpts streamed = CborOpts {.deterministic = false, .int_keys = true};
+    check_text("struct/streamed", hex_of(to_cbor_with(Point {.x = 1, .y = 2}, streamed)), "a2617902617801");
+
+    // Every encoding above passes the check.
+    check_text("check/map", det("a500617a01616f0a61741864616820616d"), "ok");
+    check_text("check/struct", det("a2617801617902"), "ok");
+    check_text("check/float16", det("f93e00"), "ok");
+    check_text("check/float32", det("fa47c35000"), "ok");
+    check_text("check/float64", det("fb3ff199999999999a"), "ok");
+    check_text("check/nan", det("f97e00"), "ok");
+    check_text("check/bignum", det("c249010000000000000000"), "ok");
+    check_text("check/tag", det("c11a514b67b0"), "ok");
+    check_text("check/simple", det("f820"), "ok");
+
+    // And what breaks it.
+    check_text("reject/long int", det("1817"), "a head longer than its argument needs at byte 0 is not deterministic");
+    check_text("reject/long length", det("5900020102"), "a head longer than its argument needs at byte 0 is not deterministic");
+    check_text("reject/indefinite", det("9fff"), "an indefinite length at byte 0 is not deterministic");
+    check_text("reject/indefinite text", det("7f6161ff"), "an indefinite length at byte 0 is not deterministic");
+    check_text("reject/order", det("a2617902617801"), "a map key out of order at byte 4 is not deterministic");
+    check_text("reject/length order", det("a262616101616202"), "a map key out of order at byte 5 is not deterministic");
+    check_text("reject/duplicate", det("a2617801617802"), "duplicate map key at byte 4");
+    check_text("reject/nested order", det("81a2617902617801"), "a map key out of order at byte 5 is not deterministic");
+    check_text("reject/wide float", det("fa3fc00000"), "a float that fits in half precision at byte 0 is not deterministic");
+    check_text("reject/wide double", det("fb3ff8000000000000"), "a float that fits in half precision at byte 0 is not deterministic");
+    check_text("reject/double as single", det("fb40f86a0000000000"), "a double that fits in single precision at byte 0 is not deterministic");
+    check_text("reject/nan payload", det("f97e01"), "a NaN other than 0xf97e00 at byte 0 is not deterministic");
+    check_text("reject/wide nan", det("fa7fc00000"), "a NaN or infinity wider than half precision at byte 0 is not deterministic");
+    check_text("reject/small bignum", det("c24101"), "a bignum that fits a plain integer head at byte 1 is not deterministic");
+    check_text("reject/zero-led bignum", det("c2490001000000000000ff"), "a bignum with a leading zero byte at byte 1 is not deterministic");
+    check_text("reject/simple in two", det("f810"), "a simple value below 32 in two bytes at byte 0");
+    check_text("reject/trailing", det("0000"), "trailing input after the value: 1 byte(s)");
+    check_text("reject/short", det("a161"), "unexpected end of input, expected a string");
+
+    // from_cbor_deterministic decodes only what passes.
+    check_text("decode/ok", int_det("1818"), "24");
+    check_text("decode/rejected", int_det("1801"), "a head longer than its argument needs at byte 0 is not deterministic");
+    return 0;
+}
