@@ -23,4 +23,12 @@ ok   skip/half
 ok   skip/double
 ok   skip/simple
 ok   skip/cut short
+ok   utf8/overlong
+ok   utf8/overlong 3
+ok   utf8/surrogate
+ok   utf8/past U+10FFFF
+ok   utf8/F8
+ok   utf8/past its end
+ok   utf8/four bytes
+ok   utf8/deterministic overlong
 exit 0

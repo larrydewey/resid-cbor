@@ -739,7 +739,7 @@ Result(Parsed(Int, CborDec), SerialError) cd_str_next(CborDec d) {
     Int n = left.n;
     if (n >= 0) {
         if (n == 0) { return cd_str_after(d); }
-        Result(CbCp, SerialError) r = cb_cp_at(d.in, d.pos, "a string");
+        Result(CbCp, SerialError) r = cb_cp_in(d.in, d.pos, d.pos + n, "a string");
         if (Err(e) = r) { return Err(e); }
         return match r { Ok(c) => parsed(c.cp, cd_set_left(cd_take(d, c.next - d.pos), n - (c.next - d.pos))), Err(e) => Err(e) };
     }
@@ -1185,7 +1185,13 @@ Result(Int, SerialError) cb_det_item(List(Int) bs, Int at, Int depth) {
     // A length or a count no longer than what is left; each part is at
     // least a byte, so a larger one cannot be satisfied.
     if (h.mt != 6 && h.arg > u64(bs.len() - body)) { return Err(eof_error(cb_head_name(h))); }
-    if (h.mt == 2 || h.mt == 3) { return Ok(body + (Int)h.arg); }
+    if (h.mt == 2) { return Ok(body + (Int)h.arg); }
+    // A text string is UTF-8, and only one spelling of each character is:
+    // an overlong form would be a second encoding of the same text.
+    if (h.mt == 3) {
+        Int chars = cb_cp_count(bs, body, body + (Int)h.arg, "a string")?;
+        return Ok(body + (Int)h.arg);
+    }
     if ((h.mt == 4 || h.mt == 5) && depth >= cbor_max_depth()) { return Err(syntax_error(f"nested deeper than {cbor_max_depth()} levels")); }
     if (h.mt == 4) { return cb_det_items(bs, body, (Int)h.arg, depth + 1); }
     if (h.mt == 5) { return cb_det_entries(bs, body, (Int)h.arg, 0 - 1, 0 - 1, depth + 1); }
