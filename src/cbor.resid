@@ -488,12 +488,18 @@ Result(CbHead, SerialError) cd_peek_head(CborDec d, Int at, Str what) {
     Int mt = b0 >> 5;
     Int ai = b0 & 31;
     if (ai < 24) { return Ok(CbHead {.mt = mt, .ai = ai, .arg = u64(ai)}); }
+    // RFC 8949 §3: 28 to 30 are reserved, and only strings, arrays, maps
+    // and the break take 31. Either is not well-formed CBOR.
+    if (ai >= 28 && ai <= 30) { return Err(syntax_error(f"reserved additional information {ai} at byte {at}")); }
+    if (ai == 31 && (mt == 0 || mt == 1 || mt == 6)) { return Err(syntax_error(f"an indefinite length on {cb_major_name(mt)} at byte {at}")); }
     if (ai == 31) { return Ok(CbHead {.mt = mt, .ai = 31, .arg = u64(0)}); }
     if (mt == 7) { return Ok(CbHead {.mt = mt, .ai = ai, .arg = u64(0)}); }
     Int n = cb_arg_width(ai);
     if (at + n >= d.in.len()) { return Err(eof_error(what)); }
     return Ok(CbHead {.mt = mt, .ai = ai, .arg = cb_arg_bytes(d.in, at + 1, n, u64(0))});
 }
+
+Str cb_major_name(Int mt) { return if (mt == 6) { "a tag" } else { "an integer" }; }
 
 Int cb_arg_width(Int ai) { return if (ai == 24) { 1 } else { if (ai == 25) { 2 } else { if (ai == 26) { 4 } else { 8 } } }; }
 
@@ -1078,9 +1084,11 @@ Result(CborDec, SerialError) cd_skip_at(CborDec d, Str what, Int depth) {
 }
 
 // Major type 7 past its head byte: a one-byte simple value or a float
-// carries its payload after it, which the head did not count.
+// carries its payload after it, which the head did not count; a break is
+// no value at all.
 Result(CborDec, SerialError) cd_skip_simple(CborDec d, Int ai, Str what) {
-    if (ai < 24 || ai == 31) { return Ok(d); }
+    if (ai == 31) { return Err(syntax_error(f"a break where {what} belongs")); }
+    if (ai < 24) { return Ok(d); }
     Int extra = cb_arg_width(ai);
     if (d.pos + extra > d.in.len()) { return Err(eof_error(what)); }
     return Ok(cd_take(d, extra));

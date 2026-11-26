@@ -31,4 +31,8 @@ ok   utf8/F8
 ok   utf8/past its end
 ok   utf8/four bytes
 ok   utf8/deterministic overlong
+ok   head/reserved 28
+ok   head/indefinite integer
+ok   head/indefinite tag
+ok   head/break as a value
 exit 0

@@ -135,5 +135,11 @@ Int main() {
     check_text("utf8/four bytes", str_of([0x64, 0xF0, 0x9F, 0x98, 0x80]), str_from_code(128512));
     check_text("utf8/deterministic overlong", det_of([0x62, 0xC0, 0xAF]), "invalid UTF-8 in a string: byte 192 never starts a character");
 
+    // Heads that are not well-formed CBOR.
+    check_text("head/reserved 28", value_of([0x1C, 1, 2, 3, 4, 5, 6, 7, 8]), "reserved additional information 28 at byte 0");
+    check_text("head/indefinite integer", value_of([0x1F]), "an indefinite length on an integer at byte 0");
+    check_text("head/indefinite tag", value_of([0xDF, 0x01]), "an indefinite length on a tag at byte 0");
+    check_text("head/break as a value", pt_of([0xA2, 0x61, 0x79, 0xFF, 0x61, 0x78, 0x07]), "a break where a value belongs");
+
     return 0;
 }
