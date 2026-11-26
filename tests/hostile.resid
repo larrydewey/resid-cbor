@@ -108,5 +108,12 @@ Int main() {
     check_text("length/skipped", pt_of([0xA2, 0x61, 0x79, 0x5B].concat(huge).concat([0x61, 0x78, 0x07])), "unexpected end of input, expected a value");
     check_text("length/one past", value_of([0x82, 0x01]), "unexpected end of input, expected a sequence");
 
+    // A bignum past Int(128) is an error, never an abort.
+    List(Int) two127 = [0x50, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    check_text("bignum/negative 2^127", value_of([0xC3].concat(two127)), "invalid value -1 - 170141183460469231731687303715884105728, expected a 128-bit integer");
+    check_text("bignum/positive 2^127 as i128", big_text(from_cbor([0xC2].concat(two127))), "invalid value 170141183460469231731687303715884105728, expected a 128-bit integer");
+    check_text("bignum/positive 2^127 as u128", ubig_text(from_cbor([0xC2].concat(two127))), "170141183460469231731687303715884105728");
+    check_text("bignum/most negative", big_text(from_cbor([0xC3, 0x50, 0x7F, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF])), "-170141183460469231731687303715884105728");
+
     return 0;
 }

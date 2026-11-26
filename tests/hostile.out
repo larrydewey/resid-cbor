@@ -13,4 +13,8 @@ ok   length/text 2^64-1
 ok   length/bytes 2^64-1
 ok   length/skipped
 ok   length/one past
+ok   bignum/negative 2^127
+ok   bignum/positive 2^127 as i128
+ok   bignum/positive 2^127 as u128
+ok   bignum/most negative
 exit 0

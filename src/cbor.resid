@@ -618,17 +618,22 @@ Result(Parsed(UInt(128), CborDec), SerialError) cd_u128(CborDec d) {
 
 Result(Parsed(UInt(128), CborDec), SerialError) cd_bignum_u128(CborDec d) { return cd_bignum(d); }
 
+// A bignum as an Int(128): a magnitude of 16 bytes can pass 2^127 - 1,
+// which an Int(128) cannot hold either way, so it is checked first.
 Result(Parsed(Int(128), CborDec), SerialError) cd_bignum_pos(CborDec d) {
-    Result(Parsed(UInt(128), CborDec), SerialError) m = cd_bignum(d);
-    if (Err(e) = m) { return Err(e); }
-    return match m { Ok(u) => parsed((Int(128))u.value, u.rest), Err(e) => Err(e) };
+    Parsed(UInt(128), CborDec) u = cd_bignum(d)?;
+    if (u.value > cb_i128_max()) { return Err(invalid_value(f"{u.value}", "a 128-bit integer")); }
+    return parsed((Int(128))u.value, u.rest);
 }
 
+// Tag 3 holds n for the integer -1 - n.
 Result(Parsed(Int(128), CborDec), SerialError) cd_bignum_neg(CborDec d) {
-    Result(Parsed(UInt(128), CborDec), SerialError) m = cd_bignum(d);
-    if (Err(e) = m) { return Err(e); }
-    return match m { Ok(u) => parsed(i128(0) - (Int(128))u.value - i128(1), u.rest), Err(e) => Err(e) };
+    Parsed(UInt(128), CborDec) u = cd_bignum(d)?;
+    if (u.value > cb_i128_max()) { return Err(invalid_value(f"-1 - {u.value}", "a 128-bit integer")); }
+    return parsed(i128(0) - (Int(128))u.value - i128(1), u.rest);
 }
+
+UInt(128) cb_i128_max() { return u128(170141183460469231731687303715884105727); }
 
 // The byte string a tag 2 or 3 wraps, as a magnitude.
 Result(Parsed(UInt(128), CborDec), SerialError) cd_bignum(CborDec d) {
