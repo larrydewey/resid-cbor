@@ -61,7 +61,7 @@ fi
     echo "FAIL resid-derive on tests/schema.resid"; exit 1;
 }
 
-for src in vectors roundtrip indefinite errors value derive deterministic cddl; do
+for src in vectors roundtrip indefinite errors value derive deterministic cddl hostile; do
     want="$ROOT/tests/$src.out"
     bin="$WORK/$src"
     if ! compile "$ROOT/tests/$src.resid" "$bin"; then

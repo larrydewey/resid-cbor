@@ -1,0 +1,103 @@
+// hostile.resid — bytes an attacker would send, and the round trips that
+// once went wrong. Every check here failed, aborted or took seconds before
+// the fix it pins.
+
+import "../src/cbor.resid";
+import "resid-serial/value.resid";
+import "check.resid";
+
+// A record with one field, so an unknown field has to be skipped.
+type Pt = { Int x; };
+
+List(Str) pt_fields() { return ["x"]; }
+
+@needs(Decoder(F))
+Result(Parsed(Pt, F), SerialError) dec_pt(F s) {
+    F s0 = read_struct_begin(s, "Pt", pt_fields())?;
+    return dec_pt_at(s0, None);
+}
+Decode(Pt, F) = dec_pt;
+
+@needs(Decoder(F))
+Result(Parsed(Pt, F), SerialError) dec_pt_at(F s, Option(Int) x) {
+    Parsed(FieldKey, F) k = read_field(s, pt_fields())?;
+    FieldKey key = k.value;
+    return match key {
+        KnownField(i) => dec_pt_slot(k.rest, x),
+        UnknownField(name) => dec_pt_at(skip_unknown(k.rest, name, pt_fields(), false)?, x),
+        EndOfFields => dec_pt_end(k.rest, x)
+    };
+}
+
+@needs(Decoder(F))
+Result(Parsed(Pt, F), SerialError) dec_pt_slot(F s, Option(Int) x) {
+    Parsed(Option(Int), F) v = read_slot(s, x, "x")?;
+    return dec_pt_at(v.rest, v.value);
+}
+
+Result(Parsed(Pt, F), SerialError) dec_pt_end(F s, Option(Int) x) {
+    Int xv = require(x, "x")?;
+    return parsed(Pt {.x = xv}, s);
+}
+
+Str pt_of(List(Int) bs) {
+    Result(Pt, SerialError) r = from_cbor(bs);
+    if (Err(e) = r) { return error_text(e); }
+    if (Ok(p) = r) { return f"x = {p.x}"; }
+    return "unreachable";
+}
+
+// `x` repeated n times.
+List(Int) times(List(Int) x, Int n, ListBuf(Int) b) {
+    if (n <= 0) { return b.finish(); }
+    return times(x, n - 1, push_all(b, x, 0));
+}
+
+ListBuf(Int) push_all(ListBuf(Int) b, List(Int) x, Int i) {
+    if (i >= x.len()) { return b; }
+    return push_all(b.push(x[i]), x, i + 1);
+}
+
+// n arrays of one element, around a 1.
+List(Int) arrays(Int n) { return times([0x81], n, ListBuf()).concat([0x01]); }
+
+// The message of a failed Value decode without its path, or what it shows.
+Str value_of(List(Int) bs) {
+    Result(Value, SerialError) r = from_cbor(bs);
+    if (Err(e) = r) { return e.msg; }
+    if (Ok(v) = r) { return show_value(v); }
+    return "unreachable";
+}
+
+Str str_of(List(Int) bs) {
+    Result(Str, SerialError) r = from_cbor(bs);
+    if (Err(e) = r) { return e.msg; }
+    if (Ok(s) = r) { return s; }
+    return "unreachable";
+}
+
+Str det_of(List(Int) bs) { return err_of(cbor_require_deterministic(bs)); }
+
+Str i128_trip(Int(128) v) {
+    Result(List(Int), SerialError) bs = to_cbor(v);
+    if (Err(e) = bs) { return error_text(e); }
+    if (Ok(b) = bs) { return cbor_hex(b) + " " + big_text(from_cbor(b)); }
+    return "unreachable";
+}
+
+Int main() {
+    // The nesting limit.
+    check("depth/limit is 64", cbor_max_depth() == 64);
+    Result(Value, SerialError) deepest = decode_value(cbor_decoder(arrays(64)));
+    check_text("depth/64 arrays", err_of(deepest), "ok");
+    check_text("depth/65 arrays", value_of(arrays(65)), "nested deeper than 64 levels");
+    check_text("depth/65 maps", value_of(times([0xA1, 0x01], 65, ListBuf()).concat([0x01])), "nested deeper than 64 levels");
+    check_text("depth/20000 arrays", value_of(arrays(20000)), "nested deeper than 64 levels");
+    check_text("depth/skipped", pt_of([0xA2, 0x61, 0x79].concat(arrays(100)).concat([0x61, 0x78, 0x07])), "nested deeper than 64 levels");
+    Result(Value, SerialError) wider = decode_value(cbor_decoder_depth(arrays(3000), 5000));
+    check_text("depth/a wider limit", err_of(wider), "ok");
+    check_text("depth/deterministic 64", det_of(arrays(64)), "ok");
+    check_text("depth/deterministic 1000000", det_of(arrays(1000000)), "nested deeper than 64 levels");
+
+    return 0;
+}

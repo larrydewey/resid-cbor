@@ -350,43 +350,84 @@ pub Result(Str, SerialError) to_cbor_hex(T x) {
 // indefinite and the container ends at a break byte.
 type CbFrame = CbArr(Int) | CbMap(Int) | CbStr(Int) | CbByt(Int);
 
+// The open frames, innermost first: a push, a pop and a change to the top
+// are each O(1), whatever the depth.
+type CbStack = CsNil | CsCons(CsCell);
+type CsCell = { CbFrame top; CbStack below; };
+
 type CborDec = {
     List(Int) in;
     Int pos;
-    List(CbFrame) open;
+    CbStack open;
+    Int depth;         // arrays and maps open, variant maps included
+    Int max_depth;     // how deep they may nest (cbor_max_depth by default)
     Int payloads;      // variant maps whose payload is still to come
     Int vmaps;         // variant maps still to be closed
 };
 
-pub CborDec cbor_decoder(List(Int) bs) {
-    List(CbFrame) none = [];
-    return CborDec {.in = bs, .pos = 0, .open = none, .payloads = 0, .vmaps = 0};
+/// How deeply arrays and maps may nest in the input `from_cbor` and
+/// `cbor_require_deterministic` read: 64. One nested deeper is refused with
+/// a syntax error ("nested deeper than 64 levels") as soon as its head is
+/// read, so the time and memory a decode takes stay linear in the input.
+/// `cbor_decoder_depth` sets another limit.
+pub Int cbor_max_depth() { return 64; }
+
+pub CborDec cbor_decoder(List(Int) bs) { return cbor_decoder_depth(bs, cbor_max_depth()); }
+
+/// A decoder that allows `max_depth` levels of arrays and maps instead of
+/// `cbor_max_depth()`.
+pub CborDec cbor_decoder_depth(List(Int) bs, Int max_depth) {
+    return CborDec {.in = bs, .pos = 0, .open = CsNil, .depth = 0, .max_depth = max_depth, .payloads = 0, .vmaps = 0};
 }
 
-CborDec cd_at(CborDec d, Int pos, List(CbFrame) open) { return CborDec {.in = d.in, .pos = pos, .open = open, .payloads = d.payloads, .vmaps = d.vmaps}; }
+CborDec cd_at(CborDec d, Int pos, CbStack open) { return CborDec {.in = d.in, .pos = pos, .open = open, .depth = d.depth, .max_depth = d.max_depth, .payloads = d.payloads, .vmaps = d.vmaps}; }
 
-CborDec cd_push(CborDec d, CbFrame f) { return cd_at(d, d.pos, d.open.concat([f])); }
+CborDec cd_depth(CborDec d, Int depth) { return CborDec {.in = d.in, .pos = d.pos, .open = d.open, .depth = depth, .max_depth = d.max_depth, .payloads = d.payloads, .vmaps = d.vmaps}; }
+
+Bool cb_container(CbFrame f) { return match f { CbArr(x) => true, CbMap(x) => true, CbStr(x) => false, CbByt(x) => false }; }
+
+// A string's frame on top.
+CborDec cd_push(CborDec d, CbFrame f) { return cd_at(d, d.pos, CsCons(CsCell {.top = f, .below = d.open})); }
+
+// An array's or a map's frame on top, one level deeper: past the limit it
+// is refused.
+Result(CborDec, SerialError) cd_open(CborDec d, CbFrame f) {
+    if (d.depth >= d.max_depth) { return Err(syntax_error(f"nested deeper than {d.max_depth} levels")); }
+    return Ok(cd_depth(cd_push(d, f), d.depth + 1));
+}
 
 CborDec cd_pop(CborDec d) {
-    Int k = d.open.len();
-    if (k == 0) { return d; }
-    return cd_at(d, d.pos, d.open[0..k - 1]);
+    CbStack o = d.open;
+    return match o {
+        CsNil => d,
+        CsCons(c) => cd_drop(cd_at(d, d.pos, c.below), cb_container(c.top))
+    };
+}
+
+// The state with a frame gone: one level shallower when it was a container.
+CborDec cd_drop(CborDec d, Bool container) {
+    if (container) { return cd_depth(d, d.depth - 1); }
+    return d;
 }
 
 CborDec cd_take(CborDec d, Int n) { return cd_at(d, d.pos + n, d.open); }
 
 // The top frame with `n` in place of its count.
 CborDec cd_set_left(CborDec d, Int n) {
-    Int k = d.open.len();
-    if (k == 0) { return d; }
-    CbFrame f = d.open[k - 1];
-    CbFrame moved = match f {
+    CbStack o = d.open;
+    return match o {
+        CsNil => d,
+        CsCons(c) => cd_at(d, d.pos, CsCons(CsCell {.top = cb_moved(c.top, n), .below = c.below}))
+    };
+}
+
+CbFrame cb_moved(CbFrame f, Int n) {
+    return match f {
         CbArr(x) => CbArr(n),
         CbMap(x) => CbMap(n),
         CbStr(x) => CbStr(n),
         CbByt(x) => CbByt(n)
     };
-    return cd_at(d, d.pos, d.open[0..k - 1].concat([moved]));
 }
 
 // How many parts the top frame has left, when it is the kind the caller
@@ -398,9 +439,14 @@ type CbLeft = { Int n; Bool ok; Str why; };
 CbLeft cb_miss(Str why) { return CbLeft {.n = 0, .ok = false, .why = why}; }
 
 CbLeft cd_left(CborDec d, Int kind) {
-    Int k = d.open.len();
-    if (k == 0) { return cb_miss("no container is open"); }
-    CbFrame f = d.open[k - 1];
+    CbStack o = d.open;
+    return match o {
+        CsNil => cb_miss("no container is open"),
+        CsCons(c) => cb_left_of(c.top, kind)
+    };
+}
+
+CbLeft cb_left_of(CbFrame f, Int kind) {
     return match f {
         CbArr(x) => if (kind == 4) { CbLeft {.n = x, .ok = true, .why = ""} } else { cb_miss("no sequence is open") },
         CbMap(x) => if (kind == 5) { CbLeft {.n = x, .ok = true, .why = ""} } else { cb_miss("no map is open") },
@@ -412,9 +458,14 @@ CbLeft cd_left(CborDec d, Int kind) {
 // The top frame's kind, 0 when nothing is open: for telling an open
 // container from a surrounding one.
 Int cd_top_kind(CborDec d) {
-    Int k = d.open.len();
-    if (k == 0) { return 0; }
-    CbFrame f = d.open[k - 1];
+    CbStack o = d.open;
+    return match o {
+        CsNil => 0,
+        CsCons(c) => cb_kind_of(c.top)
+    };
+}
+
+Int cb_kind_of(CbFrame f) {
     return match f {
         CbArr(x) => 4,
         CbMap(x) => 5,
@@ -827,10 +878,10 @@ Result(Parsed(Int, CborDec), SerialError) cd_container_begin(CborDec d, Int mt, 
     Parsed(CbHead, CborDec) h = cd_read_head(d, what)?;
     CbHead head = h.value;
     if (head.mt != mt) { return Err(invalid_type(what, cb_head_name(head))); }
-    if (head.ai == 31) { return parsed(0 - 1, cd_push(h.rest, if (mt == 4) { CbArr(0 - 1) } else { CbMap(0 - 1) })); }
+    if (head.ai == 31) { return parsed(0 - 1, cd_open(h.rest, if (mt == 4) { CbArr(0 - 1) } else { CbMap(0 - 1) })?); }
     Int len = cb_fit_arg(head.arg, h.rest, what);
     if (len < 0) { return Err(eof_error(what)); }
-    return parsed(len, cd_push(h.rest, if (mt == 4) { CbArr(len) } else { CbMap(len) }));
+    return parsed(len, cd_open(h.rest, if (mt == 4) { CbArr(len) } else { CbMap(len) })?);
 }
 
 // ─── Structs ─────────────────────────────────────────────────────────
@@ -906,7 +957,7 @@ Result(Parsed(Str, CborDec), SerialError) cd_variant_name_at(CborDec d) {
     if (head.ai != 31 && head.arg == u64(0)) { return Err(syntax_error("a variant map has no name")); }
     Int len = if (head.ai == 31) { 0 - 1 } else { cb_fit_arg(head.arg, h.rest, "a variant") };
     if (len == 0 - 1 && head.ai != 31) { return Err(eof_error("a variant")); }
-    CborDec d1 = cd_push(h.rest, if (head.ai == 31) { CbMap(0 - 1) } else { CbMap(len) });
+    CborDec d1 = cd_open(h.rest, if (head.ai == 31) { CbMap(0 - 1) } else { CbMap(len) })?;
     Parsed(FieldKey, CborDec) key = cd_field_key(d1, [])?;
     // The key used one entry; the payload is the one the variant owes.
     Int left = if (head.ai == 31) { 0 - 1 } else { len - 1 };
@@ -958,9 +1009,9 @@ Result(CborDec, SerialError) cd_variant_end(CborDec d) {
     return Ok(cd_vmaps(cd_pop(d), d.vmaps - 1));
 }
 
-CborDec cd_payloads(CborDec d, Int n) { return CborDec {.in = d.in, .pos = d.pos, .open = d.open, .payloads = n, .vmaps = d.vmaps}; }
+CborDec cd_payloads(CborDec d, Int n) { return CborDec {.in = d.in, .pos = d.pos, .open = d.open, .depth = d.depth, .max_depth = d.max_depth, .payloads = n, .vmaps = d.vmaps}; }
 
-CborDec cd_vmaps(CborDec d, Int n) { return CborDec {.in = d.in, .pos = d.pos, .open = d.open, .payloads = d.payloads, .vmaps = n}; }
+CborDec cd_vmaps(CborDec d, Int n) { return CborDec {.in = d.in, .pos = d.pos, .open = d.open, .depth = d.depth, .max_depth = d.max_depth, .payloads = d.payloads, .vmaps = n}; }
 
 // ─── Untyped reads ───────────────────────────────────────────────────
 
@@ -992,9 +1043,12 @@ Peek cb_peek_kind(CbHead head) {
 }
 
 // Skip one value of any type, read with the same head rules.
-Result(CborDec, SerialError) cd_skip(CborDec d) { return cd_skip_at(d, "a value"); }
+Result(CborDec, SerialError) cd_skip(CborDec d) { return cd_skip_at(d, "a value", d.depth); }
 
-Result(CborDec, SerialError) cd_skip_at(CborDec d, Str what) {
+// `depth` is how many arrays and maps hold the value, the open ones and
+// those being skipped: the same limit applies to what is skipped as to
+// what is read.
+Result(CborDec, SerialError) cd_skip_at(CborDec d, Str what, Int depth) {
     Parsed(CbHead, CborDec) h = cd_read_head(d, what)?;
     CbHead head = h.value;
     CborDec d1 = h.rest;
@@ -1008,9 +1062,10 @@ Result(CborDec, SerialError) cd_skip_at(CborDec d, Str what) {
         Int items = if (head.ai == 31) { 0 - 1 } else { cb_fit_arg(head.arg, d1, what) };
         if (items == 0 - 1 && head.ai != 31) { return Err(eof_error(what)); }
         Int each = if (head.mt == 5) { 2 } else { 1 };
-        return cd_skip_items(d1, items * each, head.mt);
+        if (depth >= d.max_depth) { return Err(syntax_error(f"nested deeper than {d.max_depth} levels")); }
+        return cd_skip_items(d1, items * each, head.mt, depth + 1);
     }
-    if (head.mt == 6) { return cd_skip_at(d1, "a tagged value"); }
+    if (head.mt == 6) { return cd_skip_at(d1, "a tagged value", depth); }
     return Ok(d1);
 }
 
@@ -1025,12 +1080,12 @@ Result(CborDec, SerialError) cd_skip_chunks(CborDec d, Int mt, Str what) {
 }
 
 // `n` items left, or -1 for an indefinite container's items.
-Result(CborDec, SerialError) cd_skip_items(CborDec d, Int n, Int mt) {
+Result(CborDec, SerialError) cd_skip_items(CborDec d, Int n, Int mt, Int depth) {
     if (n == 0) { return Ok(d); }
     Str what = if (mt == 5) { "a map entry" } else { "an array item" };
-    if (n > 0) { return cd_skip_items(cd_skip_at(d, what)?, n - 1, mt); }
+    if (n > 0) { return cd_skip_items(cd_skip_at(d, what, depth)?, n - 1, mt, depth); }
     if (cb_at_break(d)) { return Ok(cd_take(d, 1)); }
-    return cd_skip_items(cd_skip_at(d, what)?, 0 - 1, mt);
+    return cd_skip_items(cd_skip_at(d, what, depth)?, 0 - 1, mt, depth);
 }
 
 Result(CborDec, SerialError) cd_end(CborDec d) {
@@ -1084,7 +1139,7 @@ pub Str cbor_hex(List(Int) bs) { return cb_hex(bs); }
 //
 // to_cbor writes only bytes this accepts.
 pub Result(List(Int), SerialError) cbor_require_deterministic(List(Int) bs) {
-    Int end = cb_det_item(bs, 0)?;
+    Int end = cb_det_item(bs, 0, 0)?;
     if (end < bs.len()) { return Err(trailing_input(f"{bs.len() - end} byte(s)")); }
     return Ok(bs);
 }
@@ -1099,8 +1154,10 @@ pub Result(T, SerialError) from_cbor_deterministic(List(Int) bs) {
 
 SerialError cb_not_det(Str what, Int at) { return syntax_error(f"{what} at byte {at} is not deterministic"); }
 
-// The item at `at`, checked; the position just past it.
-Result(Int, SerialError) cb_det_item(List(Int) bs, Int at) {
+// The item at `at`, checked; the position just past it. `depth` is how
+// many arrays and maps hold it, which cbor_max_depth bounds as decoding
+// does.
+Result(Int, SerialError) cb_det_item(List(Int) bs, Int at, Int depth) {
     CbHead h = cd_peek_head(cbor_decoder(bs), at, "a value")?;
     if (h.ai == 31) { return Err(cb_not_det("an indefinite length", at)); }
     if (h.ai >= 28) { return Err(syntax_error(f"reserved additional information {h.ai} at byte {at}")); }
@@ -1112,10 +1169,11 @@ Result(Int, SerialError) cb_det_item(List(Int) bs, Int at) {
     // least a byte, so a larger one cannot be satisfied.
     if (h.mt != 6 && h.arg > u64(bs.len() - body)) { return Err(eof_error(cb_head_name(h))); }
     if (h.mt == 2 || h.mt == 3) { return Ok(body + (Int)h.arg); }
-    if (h.mt == 4) { return cb_det_items(bs, body, (Int)h.arg); }
-    if (h.mt == 5) { return cb_det_entries(bs, body, (Int)h.arg, 0 - 1, 0 - 1); }
+    if ((h.mt == 4 || h.mt == 5) && depth >= cbor_max_depth()) { return Err(syntax_error(f"nested deeper than {cbor_max_depth()} levels")); }
+    if (h.mt == 4) { return cb_det_items(bs, body, (Int)h.arg, depth + 1); }
+    if (h.mt == 5) { return cb_det_entries(bs, body, (Int)h.arg, 0 - 1, 0 - 1, depth + 1); }
     if (h.arg == u64(2) || h.arg == u64(3)) { return cb_det_bignum(bs, body); }
-    return cb_det_item(bs, body);
+    return cb_det_item(bs, body, depth);
 }
 
 // The head's argument needs every byte it was given.
@@ -1148,24 +1206,24 @@ Result(Int, SerialError) cb_det_simple(List(Int) bs, Int at, Int ai) {
     return Ok(at + 1 + w);
 }
 
-Result(Int, SerialError) cb_det_items(List(Int) bs, Int at, Int n) {
+Result(Int, SerialError) cb_det_items(List(Int) bs, Int at, Int n, Int depth) {
     if (n == 0) { return Ok(at); }
-    Int next = cb_det_item(bs, at)?;
-    return cb_det_items(bs, next, n - 1);
+    Int next = cb_det_item(bs, at, depth)?;
+    return cb_det_items(bs, next, n - 1, depth);
 }
 
 // `n` entries left; the previous key is bs[ks..ke], or ks is -1 before the
 // first.
-Result(Int, SerialError) cb_det_entries(List(Int) bs, Int at, Int n, Int ks, Int ke) {
+Result(Int, SerialError) cb_det_entries(List(Int) bs, Int at, Int n, Int ks, Int ke, Int depth) {
     if (n == 0) { return Ok(at); }
-    Int kend = cb_det_item(bs, at)?;
+    Int kend = cb_det_item(bs, at, depth)?;
     if (ks >= 0) {
         Int c = cb_span_cmp(bs, ks, ke, at, kend, 0);
         if (c == 0) { return Err(syntax_error(f"duplicate map key at byte {at}")); }
         if (c > 0) { return Err(cb_not_det("a map key out of order", at)); }
     }
-    Int vend = cb_det_item(bs, kend)?;
-    return cb_det_entries(bs, vend, n - 1, at, kend);
+    Int vend = cb_det_item(bs, kend, depth)?;
+    return cb_det_entries(bs, vend, n - 1, at, kend, depth);
 }
 
 // Bytewise order of bs[a0..a1] and bs[b0..b1].
@@ -1186,7 +1244,7 @@ Int cb_span_cmp(List(Int) bs, Int a0, Int a1, Int b0, Int b1, Int i) {
 Result(Int, SerialError) cb_det_bignum(List(Int) bs, Int at) {
     CbHead h = cd_peek_head(cbor_decoder(bs), at, "a bignum")?;
     if (h.mt != 2) { return Err(invalid_type("a bignum's byte string", cb_head_name(h))); }
-    Int end = cb_det_item(bs, at)?;
+    Int end = cb_det_item(bs, at, 0)?;
     Int body = at + cb_head_len(h);
     if (end - body <= 8) { return Err(cb_not_det("a bignum that fits a plain integer head", at)); }
     if (bs[body] == 0) { return Err(cb_not_det("a bignum with a leading zero byte", at)); }

@@ -1,0 +1,10 @@
+ok   depth/limit is 64
+ok   depth/64 arrays
+ok   depth/65 arrays
+ok   depth/65 maps
+ok   depth/20000 arrays
+ok   depth/skipped
+ok   depth/a wider limit
+ok   depth/deterministic 64
+ok   depth/deterministic 1000000
+exit 0
