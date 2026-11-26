@@ -35,4 +35,7 @@ ok   head/reserved 28
 ok   head/indefinite integer
 ok   head/indefinite tag
 ok   head/break as a value
+ok   float/subnormal
+ok   float/largest
+ok   float/half subnormal
 exit 0

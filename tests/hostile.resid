@@ -141,5 +141,9 @@ Int main() {
     check_text("head/indefinite tag", value_of([0xDF, 0x01]), "an indefinite length on a tag at byte 0");
     check_text("head/break as a value", pt_of([0xA2, 0x61, 0x79, 0xFF, 0x61, 0x78, 0x07]), "a break where a value belongs");
 
+    // Floats at the ends of the double range.
+    check_text("float/subnormal", value_of([0xFB, 0, 0, 0, 0, 0, 0, 0, 1]), "5e-324");
+    check_text("float/largest", value_of([0xFB, 0x7F, 0xEF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]), "1.7976931348623157e+308");
+    check_text("float/half subnormal", value_of([0xF9, 0x00, 0x01]), "5.9604644775390625e-08");
     return 0;
 }
