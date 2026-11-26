@@ -7,4 +7,10 @@ ok   depth/skipped
 ok   depth/a wider limit
 ok   depth/deterministic 64
 ok   depth/deterministic 1000000
+ok   length/array 2^64-1
+ok   length/map 2^63
+ok   length/text 2^64-1
+ok   length/bytes 2^64-1
+ok   length/skipped
+ok   length/one past
 exit 0

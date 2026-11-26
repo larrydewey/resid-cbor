@@ -525,10 +525,13 @@ Bool cb_at_break(CborDec d) { return d.pos < d.in.len() && d.in[d.pos] == 0xFF; 
 
 // An argument as a length: the bytes it promises, or -1 when they are not
 // there (which is a length of "indefinite" only when the head said so).
+// The argument is compared with what is left before it becomes an Int: a
+// declared length past 2^63 does not fit one, and past the input it cannot
+// be satisfied.
 Int cb_fit_arg(UInt(64) arg, CborDec d, Str what) {
-    Int n = (Int)arg;
-    if (n < 0 || d.pos + n > d.in.len()) { return -1; }
-    return n;
+    Int left = d.in.len() - d.pos;
+    if (left < 0 || arg > (UInt(64))left) { return -1; }
+    return (Int)arg;
 }
 
 Str cb_head_name(CbHead h) {

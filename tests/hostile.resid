@@ -99,5 +99,14 @@ Int main() {
     check_text("depth/deterministic 64", det_of(arrays(64)), "ok");
     check_text("depth/deterministic 1000000", det_of(arrays(1000000)), "nested deeper than 64 levels");
 
+    // A declared length past the input is an error, never an abort.
+    List(Int) huge = [0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF];
+    check_text("length/array 2^64-1", value_of([0x9B].concat(huge).concat([0x01])), "unexpected end of input, expected a sequence");
+    check_text("length/map 2^63", value_of([0xBB, 0x80, 0, 0, 0, 0, 0, 0, 0, 0x01]), "unexpected end of input, expected a map");
+    check_text("length/text 2^64-1", value_of([0x7B].concat(huge).concat([0x61])), "unexpected end of input, expected a string");
+    check_text("length/bytes 2^64-1", value_of([0x5B].concat(huge).concat([0x61])), "unexpected end of input, expected bytes");
+    check_text("length/skipped", pt_of([0xA2, 0x61, 0x79, 0x5B].concat(huge).concat([0x61, 0x78, 0x07])), "unexpected end of input, expected a value");
+    check_text("length/one past", value_of([0x82, 0x01]), "unexpected end of input, expected a sequence");
+
     return 0;
 }
