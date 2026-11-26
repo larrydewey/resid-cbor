@@ -119,5 +119,11 @@ Int main() {
     check_text("i128/below Int", i128_trip(i128(0) - i128(9223372036854775807) - i128(2)), "3b8000000000000000 -9223372036854775809");
     check_text("i128/-2^64", i128_trip(i128(0) - i128(18446744073709551616)), "3bffffffffffffffff -18446744073709551616");
 
+    // Skipping a float skips its payload too.
+    check_text("skip/half", pt_of([0xA2, 0x61, 0x79, 0xF9, 0x3E, 0x00, 0x61, 0x78, 0x07]), "x = 7");
+    check_text("skip/double", pt_of([0xA2, 0x61, 0x79, 0xFB, 0x3F, 0xF8, 0, 0, 0, 0, 0, 0, 0x61, 0x78, 0x07]), "x = 7");
+    check_text("skip/simple", pt_of([0xA2, 0x61, 0x79, 0xF8, 0x20, 0x61, 0x78, 0x07]), "x = 7");
+    check_text("skip/cut short", pt_of([0xA2, 0x61, 0x79, 0xFB, 0x3F, 0xF8]), "unexpected end of input, expected a value");
+
     return 0;
 }

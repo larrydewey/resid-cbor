@@ -19,4 +19,8 @@ ok   bignum/positive 2^127 as u128
 ok   bignum/most negative
 ok   i128/below Int
 ok   i128/-2^64
+ok   skip/half
+ok   skip/double
+ok   skip/simple
+ok   skip/cut short
 exit 0

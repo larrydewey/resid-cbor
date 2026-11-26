@@ -1074,7 +1074,16 @@ Result(CborDec, SerialError) cd_skip_at(CborDec d, Str what, Int depth) {
         return cd_skip_items(d1, items * each, head.mt, depth + 1);
     }
     if (head.mt == 6) { return cd_skip_at(d1, "a tagged value", depth); }
-    return Ok(d1);
+    return cd_skip_simple(d1, head.ai, what);
+}
+
+// Major type 7 past its head byte: a one-byte simple value or a float
+// carries its payload after it, which the head did not count.
+Result(CborDec, SerialError) cd_skip_simple(CborDec d, Int ai, Str what) {
+    if (ai < 24 || ai == 31) { return Ok(d); }
+    Int extra = cb_arg_width(ai);
+    if (d.pos + extra > d.in.len()) { return Err(eof_error(what)); }
+    return Ok(cd_take(d, extra));
 }
 
 Result(CborDec, SerialError) cd_skip_chunks(CborDec d, Int mt, Str what) {
