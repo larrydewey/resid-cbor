@@ -115,5 +115,9 @@ Int main() {
     check_text("bignum/positive 2^127 as u128", ubig_text(from_cbor([0xC2].concat(two127))), "170141183460469231731687303715884105728");
     check_text("bignum/most negative", big_text(from_cbor([0xC3, 0x50, 0x7F, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF])), "-170141183460469231731687303715884105728");
 
+    // A negative Int(128) just past Int rides a major type 1 head.
+    check_text("i128/below Int", i128_trip(i128(0) - i128(9223372036854775807) - i128(2)), "3b8000000000000000 -9223372036854775809");
+    check_text("i128/-2^64", i128_trip(i128(0) - i128(18446744073709551616)), "3bffffffffffffffff -18446744073709551616");
+
     return 0;
 }
